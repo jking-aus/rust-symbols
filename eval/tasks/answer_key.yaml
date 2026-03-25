@@ -17,10 +17,6 @@ tasks:
       - "block_verification.rs"
       - "DuplicateFullyImported"
       - "new_without_slasher_checks"
-    verifier_notes: >
-      The current verifier points at one real constructor site in the gossip
-      path, but it misses the other constructor in block_verification.rs and
-      the 6 constructor sites in beacon_chain.rs.
     key_facts:
       - >
         Definition: beacon_node/beacon_chain/src/block_verification.rs:167,
@@ -50,11 +46,6 @@ tasks:
     verifier_terms:
       - "block_verification.rs"
       - "chain_segment"
-    verifier_notes: >
-      block_verification.rs is a good anchor, but chain_segment is only one
-      indirect coverage path. The stronger ground truth is the set of test
-      functions that directly call process_block or use the import_block test
-      helper.
     key_facts:
       - >
         block_verification.rs is the primary file for process_block coverage.
@@ -90,10 +81,6 @@ tasks:
       - "PayloadVerificationStatus"
       - "Optimistic"
       - "execution_payload"
-    verifier_notes: >
-      These terms are directionally right, but they do not distinguish the
-      defining crate from the downstream users, and several exact-string uses
-      in unstable are now test-only rather than runtime.
     key_facts:
       - >
         Definition: consensus/fork_choice/src/fork_choice.rs:192;
@@ -128,9 +115,6 @@ tasks:
       - "archive"
       - "reconstruct"
       - "chain_config"
-    verifier_notes: >
-      On current unstable, archive is the real flag name and
-      reconstruct-historic-states is only an alias.
     key_facts:
       - >
         CLI definition: beacon_node/src/cli.rs:1249-1255 as a clap Arg named
@@ -167,10 +151,6 @@ tasks:
       - "process_block"
       - "import_block"
       - "beacon_chain.rs"
-    verifier_notes: >
-      The current verifier checks the two convergence/persistence functions,
-      but it misses the real network entry points and the verification stages
-      in block_verification.rs.
     key_facts:
       - >
         Gossip ingress: network_beacon_processor/gossip_methods.rs:1158
@@ -222,9 +202,6 @@ tasks:
     verifier_terms:
       - "attestation_verification"
       - "verify_unaggregated_attestation"
-    verifier_notes: >
-      The substring check is close enough to hit the unaggregated gossip entry
-      point, but it ignores the aggregated path and most of the actual checks.
     key_facts:
       - >
         Public gossip/API entry points live in
@@ -273,9 +250,6 @@ tasks:
     verifier_terms:
       - "PeerManager"
       - "disconnect"
-    verifier_notes: >
-      These terms are real but extremely broad. They do not enforce the actual
-      state transition or the downstream propagation into router/sync.
     key_facts:
       - >
         Core struct: PeerManager in
@@ -315,9 +289,6 @@ tasks:
     verifier_terms:
       - "verify_proposer_slashing"
       - "process_proposer_slashing"
-    verifier_notes: >
-      verify_proposer_slashing is correct. process_proposer_slashing is stale:
-      the real function is process_proposer_slashings (plural).
     key_facts:
       - >
         Definition: consensus/state_processing/src/per_block_processing/
@@ -375,10 +346,6 @@ tasks:
     verifier_terms:
       - "canonical_head"
       - "RwLock"
-    verifier_notes: >
-      The verifier only checks for the most obvious lock. A correct answer
-      should also mention the other RwLock/Mutex/Arc-backed state touched in
-      process_block, block_verification, and import_block helpers.
     key_facts:
       - >
         canonical_head is the critical lock domain. canonical_head.rs:9-28
