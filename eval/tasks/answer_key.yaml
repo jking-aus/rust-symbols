@@ -1,0 +1,436 @@
+# Answer key for LLM-judge verification.
+# Each entry contains the ground-truth answer that a Sonnet judge
+# compares against the agent's response.
+# Grounded against /home/kingy/software/lighthouse on branch unstable
+# at commit c7055b604 (2026-03-25).
+
+tasks:
+
+  error_provenance:
+    summary: >
+      BlockError::DuplicateFullyImported(Hash256) is defined in
+      beacon_node/beacon_chain/src/block_verification.rs:167. In current
+      unstable it is constructed at 8 production sites: 2 in
+      block_verification.rs and 6 in beacon_chain.rs. load_parent does not
+      construct it.
+    verifier_terms:
+      - "block_verification.rs"
+      - "DuplicateFullyImported"
+      - "new_without_slasher_checks"
+    verifier_notes: >
+      The current verifier points at one real constructor site in the gossip
+      path, but it misses the other constructor in block_verification.rs and
+      the 6 constructor sites in beacon_chain.rs.
+    key_facts:
+      - >
+        Definition: beacon_node/beacon_chain/src/block_verification.rs:167,
+        as BlockError::DuplicateFullyImported(Hash256).
+      - >
+        Constructor 1: block_verification.rs:821-872,
+        GossipVerifiedBlock::new_without_slasher_checks, when fork choice
+        already contains block_root.
+      - >
+        Constructor 2: block_verification.rs:1789-1827,
+        check_block_relevancy, when fork choice already contains block_root.
+      - >
+        Constructors 3-8: beacon_chain.rs:3066-3079 process_gossip_blob;
+        3095-3118 process_gossip_data_columns; 3138-3151 process_rpc_blobs;
+        3176-3189 process_engine_blobs; 3257-3281 process_rpc_custody_columns;
+        3847-3905 import_block.
+      - >
+        load_parent (block_verification.rs:1881) returns ParentUnknown for a
+        missing parent; it is not a DuplicateFullyImported constructor site.
+
+  test_coverage:
+    summary: >
+      Tests that exercise BeaconChain::process_block are concentrated in
+      beacon_node/beacon_chain/tests/block_verification.rs, with additional
+      import-path coverage in payload_invalidation.rs. chain_segment tests
+      exercise process_block indirectly through process_chain_segment.
+    verifier_terms:
+      - "block_verification.rs"
+      - "chain_segment"
+    verifier_notes: >
+      block_verification.rs is a good anchor, but chain_segment is only one
+      indirect coverage path. The stronger ground truth is the set of test
+      functions that directly call process_block or use the import_block test
+      helper.
+    key_facts:
+      - >
+        block_verification.rs is the primary file for process_block coverage.
+      - >
+        block_verification.rs:303 chain_segment_full_segment exercises
+        process_chain_segment, which in beacon_chain.rs:2957 iterates into
+        process_block.
+      - >
+        block_verification.rs:604 invalid_signature_gossip_block directly
+        calls chain.process_block and expects InvalidSignature.
+      - >
+        block_verification.rs:1061 block_gossip_verification verifies a block
+        for gossip, then directly calls chain.process_block.
+      - >
+        block_verification.rs:1408 verify_block_for_gossip_slashing_detection
+        directly calls chain.process_block after verify_block_for_gossip.
+      - >
+        block_verification.rs:1466 verify_block_for_gossip_doppelganger_detection
+        also directly calls chain.process_block.
+      - >
+        payload_invalidation.rs:159 defines an import_block helper, and tests
+        like payload_invalidation.rs:390 invalid_payload_invalidates_parent
+        exercise that import path repeatedly.
+
+  cross_crate_type:
+    summary: >
+      PayloadVerificationStatus is defined in
+      consensus/fork_choice/src/fork_choice.rs:192 with three variants:
+      Verified, Optimistic, and Irrelevant. It is re-exported by the
+      fork_choice crate and used by beacon_chain runtime code plus fork-choice
+      and beacon-chain tests.
+    verifier_terms:
+      - "PayloadVerificationStatus"
+      - "Optimistic"
+      - "execution_payload"
+    verifier_notes: >
+      These terms are directionally right, but they do not distinguish the
+      defining crate from the downstream users, and several exact-string uses
+      in unstable are now test-only rather than runtime.
+    key_facts:
+      - >
+        Definition: consensus/fork_choice/src/fork_choice.rs:192;
+        re-exported from consensus/fork_choice/src/lib.rs:7.
+      - "Three variants: Verified, Optimistic, Irrelevant"
+      - "Verified = EL declared the payload valid."
+      - "Optimistic = EL has not yet made a determination."
+      - "Irrelevant = pre-merge-fork or prior to the terminal PoW block."
+      - >
+        Runtime uses are in beacon_node/beacon_chain, especially
+        execution_payload.rs, beacon_chain.rs, block_verification.rs, and
+        payload_envelope_verification/{payload_notifier.rs,import.rs}.
+      - >
+        Test uses include consensus/fork_choice/tests/tests.rs,
+        testing/ef_tests/src/cases/fork_choice.rs,
+        beacon_node/beacon_chain/tests/payload_invalidation.rs, and the
+        #[cfg(test)] modules in
+        beacon_node/beacon_chain/src/data_availability_checker/overflow_lru_cache.rs.
+      - >
+        An exact search for PayloadVerificationStatus in this checkout did
+        not find matching uses in http_api, store, execution_layer, or
+        beacon_node/network/src/sync/tests/lookups.rs.
+
+  config_flag_trace:
+    summary: >
+      Current unstable defines --archive with alias
+      --reconstruct-historic-states. The flag flows from CLI parsing to
+      ChainConfig.archive, also enables genesis_backfill, and ultimately
+      triggers store_migrator.process_reconstruction, which runs
+      db.reconstruct_historic_states in the background.
+    verifier_terms:
+      - "archive"
+      - "reconstruct"
+      - "chain_config"
+    verifier_notes: >
+      On current unstable, archive is the real flag name and
+      reconstruct-historic-states is only an alias.
+    key_facts:
+      - >
+        CLI definition: beacon_node/src/cli.rs:1249-1255 as a clap Arg named
+        archive with alias reconstruct-historic-states.
+      - >
+        Config parsing: beacon_node/src/config.rs:557-560 sets
+        client_config.chain.archive = true and also
+        client_config.chain.genesis_backfill = true.
+      - >
+        ChainConfig field: beacon_node/beacon_chain/src/chain_config.rs:41,
+        archive: bool. genesis_backfill remains a separate bool at :89.
+      - >
+        Startup behavior: beacon_node/beacon_chain/src/builder.rs:1113-1115
+        calls beacon_chain.store_migrator.process_reconstruction() when
+        archive is enabled and oldest_block_slot == 0.
+      - >
+        Backfill-completion behavior: beacon_node/beacon_chain/src/
+        historical_blocks.rs:309-313 triggers the same reconstruction only
+        after backfill completes to genesis and config.archive is true.
+      - >
+        The background worker lives in beacon_node/beacon_chain/src/
+        migrate.rs:200-222, where process_reconstruction dispatches
+        run_reconstruction, which then calls
+        db.reconstruct_historic_states(Some(BLOCKS_PER_RECONSTRUCTION)).
+
+  block_import_flow:
+    summary: >
+      Gossip and lookup/RPC block ingress both converge on
+      BeaconChain::process_block (beacon_chain.rs:3393). From there the block
+      moves through the block_verification type-state pipeline, then through
+      import_available_block (beacon_chain.rs:3787) into import_block
+      (beacon_chain.rs:3847) for fork-choice update and persistence.
+    verifier_terms:
+      - "process_block"
+      - "import_block"
+      - "beacon_chain.rs"
+    verifier_notes: >
+      The current verifier checks the two convergence/persistence functions,
+      but it misses the real network entry points and the verification stages
+      in block_verification.rs.
+    key_facts:
+      - >
+        Gossip ingress: network_beacon_processor/gossip_methods.rs:1158
+        process_gossip_block -> 1219 verify_block_for_gossip
+        (beacon_chain.rs:3017) -> 1486 process_gossip_verified_block ->
+        beacon_chain.rs:3393 process_block.
+      - >
+        Single-block lookup/RPC ingress:
+        network_beacon_processor/sync_methods.rs:111 process_lookup_block ->
+        beacon_chain.rs:3393 process_block.
+      - >
+        Range-sync ingress: network_beacon_processor/mod.rs:625 queues
+        sync_methods.rs:531 process_chain_segment -> sync_methods.rs:692
+        beacon_chain.rs:2873 process_chain_segment ->
+        block_verification.rs:587 signature_verify_chain_segment ->
+        repeated process_block calls at beacon_chain.rs:2957.
+      - >
+        The wrapper pipeline is documented in
+        beacon_node/beacon_chain/src/block_verification.rs:1-23 and uses
+        SignedBeaconBlock/GossipVerifiedBlock -> SignatureVerifiedBlock ->
+        ExecutionPendingBlock -> ExecutedBlock.
+      - >
+        process_block records timing, inserts the block into the
+        data_availability_checker, converts it into an ExecutionPendingBlock,
+        awaits into_executed_block, then either imports immediately or waits
+        for blobs/components.
+      - >
+        ExecutionPendingBlock::from_signature_verified_components begins at
+        block_verification.rs:1380 and runs per_block_processing at :1607,
+        which is the core state-transition validation stage before import.
+      - >
+        import_available_block is a thin async wrapper that records blob timing
+        and then calls import_block in a blocking task.
+      - >
+        import_block takes an upgradable fork-choice read lock at
+        beacon_chain.rs:3903, upgrades to a write lock at :3910, calls
+        fork_choice.on_block, updates caches/observations/validator monitor,
+        and then persists StoreOp::PutBlock and StoreOp::PutState.
+
+  attestation_verify:
+    summary: >
+      Lighthouse has separate gossip/API attestation verification and
+      block-inclusion verification. The main public gossip/API entry points are
+      BeaconChain::verify_unaggregated_attestation_for_gossip
+      (beacon_chain.rs:2115) and
+      BeaconChain::verify_aggregated_attestation_for_gossip
+      (beacon_chain.rs:2170), which delegate to staged wrappers in
+      attestation_verification.rs.
+    verifier_terms:
+      - "attestation_verification"
+      - "verify_unaggregated_attestation"
+    verifier_notes: >
+      The substring check is close enough to hit the unaggregated gossip entry
+      point, but it ignores the aggregated path and most of the actual checks.
+    key_facts:
+      - >
+        Public gossip/API entry points live in
+        beacon_node/beacon_chain/src/beacon_chain.rs:2115
+        verify_unaggregated_attestation_for_gossip and :2170
+        verify_aggregated_attestation_for_gossip.
+      - >
+        The staged wrapper pattern is in
+        beacon_node/beacon_chain/src/attestation_verification.rs:18-23:
+        SingleAttestation -> IndexedUnaggregatedAttestation ->
+        VerifiedUnaggregatedAttestation, and
+        SignedAggregateAndProof -> IndexedAggregatedAttestation ->
+        VerifiedAggregatedAttestation.
+      - >
+        Unaggregated verification is staged through
+        IndexedUnaggregatedAttestation::verify and
+        VerifiedUnaggregatedAttestation::verify in
+        attestation_verification.rs. The checks cover slot propagation range,
+        target epoch/root consistency, known head block, duplicate gossip
+        attesters, committee membership, subnet correctness, and observation.
+      - >
+        Unaggregated signatures are checked by
+        verify_attestation_signature at attestation_verification.rs:1299.
+      - >
+        Aggregated verification is staged through
+        IndexedAggregatedAttestation::verify and
+        VerifiedAggregatedAttestation::verify. It checks the known head block,
+        target root, non-empty aggregation bits, selection proof,
+        aggregator-in-committee, duplicate aggregate suppression, and duplicate
+        aggregator suppression.
+      - >
+        Aggregated signature verification is handled by
+        verify_signed_aggregate_signatures at
+        attestation_verification.rs:1396.
+      - >
+        Block-inclusion verification is separate: consensus/state_processing/
+        src/per_block_processing/process_operations.rs dispatches to
+        phase-specific process_attestations/process_attestation functions
+        during per_block_processing.
+
+  peer_disconnect:
+    summary: >
+      PeerManager handles peer disconnection both reactively, when libp2p
+      reports ConnectionClosed, and proactively, when the heartbeat or peer
+      scoring decides a peer should be disconnected.
+    verifier_terms:
+      - "PeerManager"
+      - "disconnect"
+    verifier_notes: >
+      These terms are real but extremely broad. They do not enforce the actual
+      state transition or the downstream propagation into router/sync.
+    key_facts:
+      - >
+        Core struct: PeerManager in
+        beacon_node/lighthouse_network/src/peer_manager/mod.rs
+      - >
+        Reactive path: peer_manager/network_behaviour.rs:301-327 handles
+        ConnectionClosed, emits PeerManagerEvent::PeerDisconnected at :320
+        when appropriate, and then calls inject_disconnect at :327.
+      - >
+        inject_disconnect in peer_manager/mod.rs:859-879 updates PeerDB via
+        peerdb.rs:1149 inject_disconnect, clears ping/status timers, and emits
+        any unban events from purging old entries.
+      - >
+        PeerDB tracks Connected / Disconnecting / Disconnected / Banned states
+        in peer_manager/peerdb/peer_info.rs:566-585, and notify_disconnecting
+        in peerdb.rs:1162 marks a normal graceful disconnect in progress.
+      - >
+        Service propagation: lighthouse_network/src/service/mod.rs:1757
+        converts PeerManagerEvent::PeerDisconnected into NetworkEvent::
+        PeerDisconnected; beacon_node/network/src/service.rs:489 forwards
+        RouterMessage::PeerDisconnected; beacon_node/network/src/router.rs:152
+        forwards SyncMessage::Disconnect; beacon_node/network/src/sync/manager.rs:912
+        handles it with peer_disconnect.
+      - >
+        Proactive disconnects come from score transitions and pruning:
+        handle_score_action in peer_manager/mod.rs:256-280 emits
+        DisconnectPeer on ScoreUpdateResult::Disconnect, disconnect_peer at
+        :926 marks notify_disconnecting(false), and heartbeat at :1421 calls
+        prune_excess_peers, which disconnects peers with GoodbyeReason::TooManyPeers.
+
+  caller_reachability:
+    summary: >
+      verify_proposer_slashing has two direct callers in current Lighthouse:
+      ProposerSlashing::validate in verify_operation.rs and
+      process_proposer_slashings in process_operations.rs. Those two call sites
+      are reached from distinct external paths.
+    verifier_terms:
+      - "verify_proposer_slashing"
+      - "process_proposer_slashing"
+    verifier_notes: >
+      verify_proposer_slashing is correct. process_proposer_slashing is stale:
+      the real function is process_proposer_slashings (plural).
+    key_facts:
+      - >
+        Definition: consensus/state_processing/src/per_block_processing/
+        verify_proposer_slashing.rs:18.
+      - >
+        Direct caller 1: consensus/state_processing/src/verify_operation.rs:254-262,
+        where VerifyOperation<ProposerSlashing>::validate calls
+        verify_proposer_slashing(&self, ...).
+      - >
+        Gossip proposer-slashing path:
+        beacon_node/network/src/router.rs:417 ->
+        network_beacon_processor/mod.rs:322 send_gossip_proposer_slashing ->
+        gossip_methods.rs:1695 process_gossip_proposer_slashing ->
+        beacon_chain.rs:2587 verify_proposer_slashing_for_gossip ->
+        observed_operations.rs:125 verify_and_observe ->
+        verify_operation.rs:254 validate ->
+        verify_proposer_slashing.rs:18.
+      - >
+        HTTP API path:
+        beacon_node/http_api/src/beacon/pool.rs:265
+        post_beacon_pool_proposer_slashings
+        POST /eth/v1/beacon/pool/proposer_slashings ->
+        beacon_chain.rs:2587 verify_proposer_slashing_for_gossip ->
+        observed_operations.rs:125 ->
+        verify_operation.rs:254 validate ->
+        verify_proposer_slashing.rs:18.
+      - >
+        Direct caller 2: consensus/state_processing/src/per_block_processing/
+        process_operations.rs:378-395, where process_proposer_slashings calls
+        verify_proposer_slashing for each proposer slashing in a block body.
+      - >
+        Gossip block import path:
+        gossip_methods.rs:1486 process_gossip_verified_block ->
+        beacon_chain.rs:3393 process_block ->
+        block_verification.rs:1607 per_block_processing ->
+        per_block_processing.rs:202 process_operations ->
+        process_operations.rs:394 verify_proposer_slashing.
+      - >
+        Lookup/RPC block import path:
+        sync_methods.rs:111 process_lookup_block ->
+        beacon_chain.rs:3393 process_block ->
+        the same per_block_processing/process_operations chain.
+      - >
+        Range-sync path:
+        sync_methods.rs:531 process_chain_segment ->
+        beacon_chain.rs:2873 process_chain_segment ->
+        repeated process_block calls ->
+        the same per_block_processing/process_operations chain.
+
+  shared_state:
+    summary: >
+      process_block/import_block touches several shared mutable structures. The
+      highest-risk lock is canonical_head's fork-choice lock, but it is not
+      the only shared state involved in block import.
+    verifier_terms:
+      - "canonical_head"
+      - "RwLock"
+    verifier_notes: >
+      The verifier only checks for the most obvious lock. A correct answer
+      should also mention the other RwLock/Mutex/Arc-backed state touched in
+      process_block, block_verification, and import_block helpers.
+    key_facts:
+      - >
+        canonical_head is the critical lock domain. canonical_head.rs:9-28
+        explicitly warns about deadlocks around its RwLock<BeaconForkChoice>,
+        RwLock<CachedHead>, and Mutex<()>; import_block takes an upgradable
+        fork-choice read lock at beacon_chain.rs:3903 and upgrades to a write
+        lock at :3910.
+      - >
+        block_times_cache is Arc<RwLock<BlockTimesCache>> (beacon_chain.rs:464).
+        It is written in process_block (:3406, :3447, :3467),
+        block_verification.rs:1451, import_available_block (:3805), and
+        import_block metrics/event updates (:4445 onward).
+      - >
+        validator_pubkey_cache is RwLock<ValidatorPubkeyCache<T>>
+        (beacon_chain.rs:460). It is read throughout block/attestation
+        signature verification and taken with an upgradable read in import_block
+        at beacon_chain.rs:3880 when newly deposited validators may need to be
+        inserted.
+      - >
+        observed_slashable is RwLock<ObservedSlashable<_>>
+        (beacon_chain.rs:421). It is written in verification helpers invoked
+        from process_block, especially
+        ExecutionPendingBlock::from_signature_verified_components
+        (block_verification.rs:1388-1392), plus the blob/data-column
+        slashability helpers at beacon_chain.rs:3622 and :3736. It is not a
+        direct import_block write.
+      - >
+        observed_block_producers is RwLock<ObservedBlockProducers<_>>
+        (beacon_chain.rs:414). It is written during block verification
+        (block_verification.rs:992-1005 and :1394-1398), before import_block
+        itself, and pruned during canonical-head maintenance.
+      - >
+        shuffling_cache is RwLock<ShufflingCache> (beacon_chain.rs:456). It is
+        read and written in import_block_update_shuffling_cache_fallible at
+        beacon_chain.rs:4497-4515, and also read/pruned elsewhere.
+      - >
+        validator_monitor is RwLock<ValidatorMonitor<_>> (beacon_chain.rs:481).
+        import_block_update_validator_monitor takes both write and read access
+        at beacon_chain.rs:4238 onward; the same monitor is also updated from
+        gossip/API operation paths.
+      - >
+        observed_attestations and observed_block_attesters are RwLock-backed
+        caches (beacon_chain.rs:396 and :404). import_block_observe_attestations
+        writes both at beacon_chain.rs:4341 and :4369; attestation gossip
+        verification also uses these caches for duplicate suppression.
+      - >
+        data_availability_checker is Arc<DataAvailabilityChecker<T>>
+        (beacon_chain.rs:486). process_block mutates it before execution at
+        beacon_chain.rs:3422, and the gossip/RPC blob and data-column paths
+        mutate it concurrently during availability handling.
+      - >
+        early_attester_cache, pre_finalization_block_cache, and
+        light_client_server_cache are also mutated during successful import or
+        rollback, even though their internal locking is abstracted behind the
+        field type.

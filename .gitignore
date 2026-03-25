@@ -1,5 +1,7 @@
 /target
 /eval/results/
+/eval/dockerfiles/lighthouse-kg/
+/eval/dockerfiles/.env
 __pycache__/
 *.pyc
 .idea/

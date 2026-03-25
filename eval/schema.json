@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "required": ["answer", "key_findings"],
+  "additionalProperties": false,
+  "properties": {
+    "answer": {
+      "type": "string",
+      "description": "Complete answer with file paths, line numbers, function names, and explanations."
+    },
+    "key_findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["file", "description"],
+        "additionalProperties": false,
+        "properties": {
+          "file": { "type": "string" },
+          "line": { "type": "integer" },
+          "symbol": { "type": "string" },
+          "description": { "type": "string" }
+        }
+      }
+    }
+  }
+}

@@ -1,1026 +1,1018 @@
 #!/usr/bin/env python3
-"""Eval harness for comparing code indexer / knowledge-graph effectiveness.
+"""Dockerized eval runner — compares indexer tools via Claude CLI agents.
 
-Runs navigation and comprehension tasks against a codebase using the Claude API
-with tool use, measuring tokens, tool calls, wall time, and correctness across
-pluggable indexer configurations.
+Two eval modes:
+  indexer-only  — each tool answers from its own data (no source code)
+  with-source   — lighthouse source code available alongside tool data
 
 Usage:
-    python runner.py --workspace /path/to/project --runs 1
-    python runner.py --workspace /path/to/project --task-id find_struct --indexer-name baseline --runs 1
-    python runner.py --workspace /path/to/project --results results/results-latest.json
+  ./eval build                                    # Build all Docker images
+  ./eval run indexer-only                         # Run indexer-only mode
+  ./eval run with-source                          # Run with-source mode
+  ./eval run all                                  # Run both modes
+  ./eval run all --runs 3 --max-parallel 8        # Control execution
+  ./eval run indexer-only --task-id X --indexer Y  # Filter
+  ./eval report                                   # Report from latest results
+  ./eval                                          # Interactive picker
 """
 
-import argparse
-import concurrent.futures
-import glob as glob_mod
-import importlib.util
-import json
-import math
-import os
-import random
-import re
-import subprocess
-import sys
-import threading
-import time
-from collections import defaultdict
-from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, Optional
+from __future__ import annotations
 
-import httpx
+import argparse
+import json
+import os
+import subprocess
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from pathlib import Path
+
 import yaml
 
-try:
-    import anthropic as _anthropic_mod
-    from anthropic import Anthropic
-    HAS_ANTHROPIC = True
-except ImportError:
-    _anthropic_mod = None
-    HAS_ANTHROPIC = False
-
-
 # ---------------------------------------------------------------------------
-# API client (supports both direct Anthropic API and Bedrock)
+# Paths
 # ---------------------------------------------------------------------------
 
-MODEL_ALIASES = {
-    "sonnet": "claude-sonnet-4-20250514",
-    "haiku": "claude-haiku-4-5-20251001",
-    "opus": "claude-opus-4-6",
+EVAL_DIR = Path(__file__).resolve().parent
+DOCKERFILES_DIR = EVAL_DIR / "dockerfiles"
+TASKS_FILE = EVAL_DIR / "tasks" / "tasks.yaml"
+ANSWER_KEY_FILE = EVAL_DIR / "tasks" / "answer_key.yaml"
+INDEXERS_DIR = EVAL_DIR / "indexers"
+SCHEMA_FILE = EVAL_DIR / "schema.json"
+RESULTS_DIR = EVAL_DIR / "results"
+
+# ---------------------------------------------------------------------------
+# Interactive menu (matches agent_benchmarks pattern)
+# ---------------------------------------------------------------------------
+
+ACTIONS = {
+    "build": "Build all Docker images",
+    "run": "Run eval tasks",
+    "report": "Show results from latest run",
 }
 
-BEDROCK_MODEL_MAP = {
-    "claude-sonnet-4-20250514": "us.anthropic.claude-sonnet-4-20250514-v1:0",
-    "claude-haiku-4-5-20251001": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
-    "claude-opus-4-6": "us.anthropic.claude-opus-4-6-v1:0",
+MODES = {
+    "indexer-only": "Compare tools without source code",
+    "with-source": "Compare tools with lighthouse source available",
+    "all": "Run both modes",
 }
 
 
-class ContentBlock:
-    """A single content block from an API response."""
-    def __init__(self, data: dict):
-        self.type = data.get("type")
-        self.text = data.get("text", "")
-        self.id = data.get("id", "")
-        self.name = data.get("name", "")
-        self.input = data.get("input", {})
+def prompt_choice(label: str, options: list[str], descriptions: dict[str, str] | None = None) -> str:
+    print(f"\n{label}")
+    if descriptions:
+        max_len = max(len(o) for o in options)
+        for i, opt in enumerate(options, 1):
+            desc = descriptions.get(opt, "")
+            pad = " " * (max_len - len(opt) + 2)
+            print(f"  {i}) {opt}{pad}— {desc}" if desc else f"  {i}) {opt}")
+    else:
+        for i, opt in enumerate(options, 1):
+            print(f"  {i}) {opt}")
+    while True:
+        try:
+            raw = input("Select [number]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            raise SystemExit(130)
+        if raw.isdigit() and 1 <= int(raw) <= len(options):
+            return options[int(raw) - 1]
+        print(f"  Invalid choice. Enter 1-{len(options)}.")
 
 
-class MessageResponse:
-    """Unified response wrapper for both Anthropic SDK and raw Bedrock."""
-    def __init__(self, data: dict):
-        self.content = [ContentBlock(b) for b in (data.get("content") or [])]
-        usage = data.get("usage") or {}
-        self.input_tokens = usage.get("input_tokens", 0)
-        self.output_tokens = usage.get("output_tokens", 0)
-        self.cache_read_tokens = usage.get("cache_read_input_tokens", 0)
-
-
-class BedrockClient:
-    """Minimal Messages API client for Bedrock with bearer token auth."""
-
-    def __init__(self, region: str, token: str):
-        self.base = f"https://bedrock-runtime.{region}.amazonaws.com"
-        self.token = token
-        self.http = httpx.Client(timeout=120)
-
-    def create_message(self, *, model: str, max_tokens: int, system: str,
-                       tools: list, messages: list,
-                       temperature: float = 1.0) -> dict:
-        url = f"{self.base}/model/{model}/invoke"
-        resp = self.http.post(url, json={
-            "anthropic_version": "bedrock-2023-05-31",
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "system": system,
-            "tools": tools,
-            "messages": messages,
-        }, headers={
-            "Authorization": f"Bearer {self.token}",
-            "Content-Type": "application/json",
-        })
-        if resp.status_code != 200:
-            raise RuntimeError(f"Bedrock {resp.status_code}: {resp.text[:300]}")
-        return resp.json()
-
-
-class UnifiedClient:
-    """Auto-detects Bedrock or direct Anthropic API based on env vars."""
-
-    def __init__(self):
-        self.is_bedrock = False
-        self._bedrock = None
-        self._anthropic = None
-
-        use_bedrock = os.environ.get("CLAUDE_CODE_USE_BEDROCK", "").strip()
-        bearer = os.environ.get("AWS_BEARER_TOKEN_BEDROCK", "").strip()
-        region = os.environ.get("AWS_REGION", "us-west-2")
-
-        if use_bedrock == "1" and bearer:
-            print(f"Using Bedrock (region={region})")
-            self.is_bedrock = True
-            self._bedrock = BedrockClient(region, bearer)
-        elif HAS_ANTHROPIC:
-            print("Using Anthropic API")
-            self._anthropic = Anthropic()
-        else:
-            raise RuntimeError(
-                "No API credentials found. Set ANTHROPIC_API_KEY or "
-                "CLAUDE_CODE_USE_BEDROCK=1 + AWS_BEARER_TOKEN_BEDROCK."
-            )
-
-    def create_message(self, *, model: str, max_tokens: int, system: str,
-                       tools: list, messages: list,
-                       temperature: float = 1.0) -> MessageResponse:
-        if self.is_bedrock:
-            bedrock_model = BEDROCK_MODEL_MAP.get(model, model)
-            data = self._bedrock.create_message(
-                model=bedrock_model, max_tokens=max_tokens,
-                system=system, tools=tools, messages=messages,
-                temperature=temperature,
-            )
-            return MessageResponse(data)
-
-        r = self._anthropic.messages.create(
-            model=model, max_tokens=max_tokens, temperature=temperature,
-            system=system, tools=tools, messages=messages,
-        )
-        data = {
-            "content": [
-                {"type": b.type, "text": getattr(b, "text", ""),
-                 "id": getattr(b, "id", ""), "name": getattr(b, "name", ""),
-                 "input": getattr(b, "input", {})}
-                for b in r.content
-            ],
-            "usage": {
-                "input_tokens": r.usage.input_tokens,
-                "output_tokens": r.usage.output_tokens,
-                "cache_read_input_tokens": getattr(r.usage, "cache_read_input_tokens", 0) or 0,
-            },
-        }
-        return MessageResponse(data)
+def prompt_multi_choice(label: str, options: list[str], descriptions: dict[str, str] | None = None) -> list[str]:
+    """Numbered menu with 0=all and comma-separated multi-select."""
+    print(f"\n{label}")
+    print("  0) all")
+    if descriptions:
+        max_len = max(len(o) for o in options)
+        for i, opt in enumerate(options, 1):
+            desc = descriptions.get(opt, "")
+            pad = " " * (max_len - len(opt) + 2)
+            print(f"  {i}) {opt}{pad}— {desc}" if desc else f"  {i}) {opt}")
+    else:
+        for i, opt in enumerate(options, 1):
+            print(f"  {i}) {opt}")
+    while True:
+        try:
+            raw = input("Select [numbers, comma-separated, or 0 for all]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            raise SystemExit(130)
+        if raw == "0" or raw.lower() == "all":
+            return options[:]
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        if all(p.isdigit() and 1 <= int(p) <= len(options) for p in parts) and parts:
+            return [options[int(p) - 1] for p in parts]
+        print(f"  Invalid choice. Enter comma-separated numbers 1-{len(options)}, or 0 for all.")
 
 
 # ---------------------------------------------------------------------------
-# Data structures
+# Loaders
 # ---------------------------------------------------------------------------
 
-@dataclass
-class ToolCall:
-    name: str
-    input: dict
-    output_bytes: int
-    duration_ms: int
+
+def load_env(env_path: Path) -> dict[str, str]:
+    env = {"IS_SANDBOX": "1"}
+    if not env_path.exists():
+        return env
+    for line in env_path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" in line:
+            k, v = line.split("=", 1)
+            env[k.strip()] = v.strip()
+    # Host env vars override .env values
+    for k in list(env):
+        if k in os.environ:
+            env[k] = os.environ[k]
+    return env
 
 
-@dataclass
-class RunResult:
-    task_id: str
-    indexer: str
-    run_number: int
-    input_tokens: int
-    output_tokens: int
-    cache_read_tokens: int
-    peak_input_tokens: int
-    tool_calls: list  # list[ToolCall]
-    wall_time_ms: int
-    turns: int
-    answer: str
-    correct: bool
-    error: Optional[str] = None
+def load_tasks(path: Path) -> list[dict]:
+    data = yaml.safe_load(path.read_text())
+    return data.get("tasks", data) if isinstance(data, dict) else data
 
 
-@dataclass
-class Task:
-    id: str
-    level: int
-    category: str
-    prompt: str
-    description: str
-    verify_type: str
-    verify_values: list
-    max_turns: int = 10
-
-
-@dataclass
-class Indexer:
-    name: str
-    setup_command: Optional[str]
-    system_prompt_extra: str
-    files: list = field(default_factory=list)
-    tool_module_path: Optional[str] = None
-    tool_config: dict = field(default_factory=dict)
-    # Set at runtime by setup_indexer:
-    tool_module: Any = field(default=None, repr=False)
-    tool_context: Any = field(default=None, repr=False)
-    tool_names: set = field(default_factory=set, repr=False)
-
-
-# ---------------------------------------------------------------------------
-# Loading configs
-# ---------------------------------------------------------------------------
-
-def load_tasks(path: str) -> list:
-    tasks = []
-    p = Path(path)
-    files = sorted(p.glob("*.yaml")) if p.is_dir() else [p]
-    for f in files:
-        with open(f) as fh:
-            data = yaml.safe_load(fh)
-        items = data if isinstance(data, list) else data.get("tasks", [data])
-        for t in items:
-            tasks.append(Task(
-                id=t["id"],
-                level=t["level"],
-                category=t["category"],
-                prompt=t["prompt"],
-                description=t["description"],
-                verify_type=t["verify"]["type"],
-                verify_values=t["verify"]["values"],
-                max_turns=t.get("max_turns", 10),
-            ))
-    return tasks
-
-
-def load_indexers(path: str) -> list:
-    p = Path(path)
-    files = sorted(p.glob("*.yaml")) if p.is_dir() else [p]
+def load_indexers(indexers_dir: Path, workspace: str) -> list[dict]:
     indexers = []
-    for f in files:
-        with open(f) as fh:
-            data = yaml.safe_load(fh)
-        indexers.append(Indexer(
-            name=data["name"],
-            setup_command=data.get("setup_command"),
-            system_prompt_extra=data.get("system_prompt_extra", ""),
-            files=data.get("files", []),
-            tool_module_path=data.get("tool_module"),
-            tool_config=data.get("tool_config", {}),
-        ))
+    for f in sorted(indexers_dir.glob("*.yaml")):
+        idx = yaml.safe_load(f.read_text())
+        # Resolve {workspace} in mount paths
+        for mode_cfg in idx.get("modes", {}).values():
+            for mount in mode_cfg.get("mounts", []):
+                mount["src"] = mount["src"].replace("{workspace}", workspace)
+        indexers.append(idx)
     return indexers
 
 
-# ---------------------------------------------------------------------------
-# Tool definitions (what the agent sees)
-# ---------------------------------------------------------------------------
-
-TOOL_DEFS = [
-    {
-        "name": "read_file",
-        "description": "Read a file with line numbers (max 200 lines per call). Path relative to workspace root.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Relative path from workspace root"},
-                "offset": {"type": "integer", "description": "Start line (1-based)"},
-                "limit": {"type": "integer", "description": "Max lines to return (capped at 200)"},
-            },
-            "required": ["path"],
-        },
-    },
-    {
-        "name": "grep",
-        "description": "Search for a regex pattern in a file or directory. Returns matching lines with line numbers (max 50 matches).",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "pattern": {"type": "string", "description": "Regex pattern"},
-                "path": {"type": "string", "description": "File or directory (relative)"},
-                "flags": {"type": "string", "description": "Extra grep flags e.g. '-r -i -l'"},
-            },
-            "required": ["pattern", "path"],
-        },
-    },
-    {
-        "name": "glob_files",
-        "description": "Find files matching a glob pattern. Returns relative paths (max 100).",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "pattern": {"type": "string", "description": "Glob pattern (e.g. '**/*.rs')"},
-                "path": {"type": "string", "description": "Base directory relative to workspace root"},
-            },
-            "required": ["pattern"],
-        },
-    },
-    {
-        "name": "bash",
-        "description": "Run a read-only shell command (max 50KB output). Write operations are blocked.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "command": {"type": "string", "description": "Shell command"},
-            },
-            "required": ["command"],
-        },
-    },
-    {
-        "name": "submit_answer",
-        "description": "Submit your final answer when done.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "answer": {"type": "string", "description": "Your complete answer"},
-            },
-            "required": ["answer"],
-        },
-    },
-]
+def load_schema(path: Path) -> str:
+    return json.dumps(json.loads(path.read_text()), separators=(",", ":"))
 
 
 # ---------------------------------------------------------------------------
-# Tool execution
+# Docker image builds
 # ---------------------------------------------------------------------------
 
-MAX_READ_LINES = 200
-MAX_GREP_MATCHES = 50
-MAX_GLOB_RESULTS = 100
-MAX_BASH_OUTPUT = 50_000
-MAX_TOOL_OUTPUT = 50_000  # Universal cap on any single tool result (bytes)
 
-# Context budget: truncate old tool results when message history gets large.
-# Sonnet has 200K context; leave headroom for system prompt + current turn.
-MAX_CONTEXT_CHARS = 500_000  # ~125K tokens (chars / 4 ≈ tokens)
-TRUNCATED_RESULT_PLACEHOLDER = "[output truncated to save context — use more specific queries]"
+def build_images(skip: bool = False) -> None:
+    if skip:
+        return
 
-
-def _shell_quote(s: str) -> str:
-    return "'" + s.replace("'", "'\\''") + "'"
-
-
-def _resolve_path(path: str, workspace: str) -> Optional[str]:
-    """Resolve a relative path within the workspace. Returns None if it escapes."""
-    resolved = Path(os.path.join(workspace, path)).resolve()
-    ws = Path(workspace).resolve()
-    if not str(resolved).startswith(str(ws)):
-        return None
-    return str(resolved)
-
-
-def _cap_output(result: str) -> str:
-    """Apply universal byte cap to any tool output."""
-    if len(result) > MAX_TOOL_OUTPUT:
-        return (
-            result[:MAX_TOOL_OUTPUT]
-            + f"\n[... output truncated at {MAX_TOOL_OUTPUT} bytes. "
-            f"Use more specific queries to narrow results.]"
+    # 1. Clone/update lighthouse-kg on host
+    kg_cache = DOCKERFILES_DIR / "lighthouse-kg"
+    if (kg_cache / ".git").exists():
+        print("[build] Updating lighthouse-kg cache...")
+        subprocess.run(["git", "-C", str(kg_cache), "pull"], check=True)
+    else:
+        print("[build] Cloning lighthouse-kg...")
+        subprocess.run(
+            ["git", "clone", "git@github.com:sigp/lighthouse-kg.git", str(kg_cache)],
+            check=True,
         )
-    return result
 
+    # 2. Base image
+    print("[build] Building eval-base...")
+    subprocess.run(
+        ["docker", "build", "-t", "eval-base", "-f", "Dockerfile.base", "."],
+        cwd=str(DOCKERFILES_DIR),
+        check=True,
+    )
 
-def execute_tool(name: str, params: dict, workspace: str,
-                  indexer: Optional["Indexer"] = None) -> str:
-    """Execute a tool call and return the result string."""
+    # 3. Baseline (base + lighthouse source)
+    print("[build] Building eval-baseline...")
+    subprocess.run(
+        ["docker", "build", "-t", "eval-baseline", "-f", "Dockerfile.baseline", "."],
+        cwd=str(DOCKERFILES_DIR),
+        check=True,
+    )
 
-    # Delegate to indexer tool module if it owns this tool
-    if indexer and indexer.tool_module and name in indexer.tool_names:
-        return _cap_output(indexer.tool_module.execute(name, params, indexer.tool_context))
+    # 4. KG without source
+    print("[build] Building eval-kg...")
+    subprocess.run(
+        [
+            "docker", "build",
+            "--build-arg", "BASE_IMAGE=eval-base",
+            "-t", "eval-kg",
+            "-f", "Dockerfile.kg", ".",
+        ],
+        cwd=str(DOCKERFILES_DIR),
+        check=True,
+    )
 
-    if name == "read_file":
-        resolved = _resolve_path(params["path"], workspace)
-        if not resolved:
-            return "Error: path outside workspace"
-        try:
-            with open(resolved) as f:
-                lines = f.readlines()
-            offset = max(0, params.get("offset", 1) - 1)
-            limit = min(params.get("limit", MAX_READ_LINES), MAX_READ_LINES)
-            selected = lines[offset:offset + limit]
-            if not selected:
-                return "(empty or beyond end of file)"
-            content = "".join(
-                f"{offset + i + 1:>6}| {line}" for i, line in enumerate(selected)
-            )
-            total = len(lines)
-            if offset + limit < total:
-                content += f"\n[... truncated at line {offset + limit}/{total}. Use offset to read more.]\n"
-            return _cap_output(content)
-        except Exception as e:
-            return f"Error: {e}"
+    # 5. KG with source
+    print("[build] Building eval-kg-source...")
+    subprocess.run(
+        [
+            "docker", "build",
+            "--build-arg", "BASE_IMAGE=eval-baseline",
+            "-t", "eval-kg-source",
+            "-f", "Dockerfile.kg", ".",
+        ],
+        cwd=str(DOCKERFILES_DIR),
+        check=True,
+    )
 
-    elif name == "grep":
-        resolved = _resolve_path(params["path"], workspace)
-        if not resolved:
-            return "Error: path outside workspace"
-        flags = params.get("flags", "")
-        cmd = f"grep -n {flags} -- {_shell_quote(params['pattern'])} {_shell_quote(resolved)}"
-        try:
-            result = subprocess.run(
-                cmd, shell=True, capture_output=True, text=True,
-                timeout=15, cwd=workspace,
-            )
-            lines = result.stdout.splitlines(keepends=True)
-            if len(lines) > MAX_GREP_MATCHES:
-                output = "".join(lines[:MAX_GREP_MATCHES])
-                output += f"\n[... {len(lines) - MAX_GREP_MATCHES} more matches truncated]\n"
-            else:
-                output = result.stdout
-            return _cap_output(output) if output.strip() else "(no matches)"
-        except subprocess.TimeoutExpired:
-            return "Error: grep timed out"
-
-    elif name == "glob_files":
-        base = params.get("path", ".")
-        resolved = _resolve_path(base, workspace)
-        if not resolved:
-            return "Error: path outside workspace"
-        pattern = params["pattern"]
-        matches = sorted(glob_mod.glob(os.path.join(resolved, pattern), recursive=True))
-        truncated = len(matches) > MAX_GLOB_RESULTS
-        ws = Path(workspace).resolve()
-        rel = []
-        for m in matches[:MAX_GLOB_RESULTS]:
-            try:
-                rel.append(str(Path(m).relative_to(ws)))
-            except ValueError:
-                pass
-        result = "\n".join(rel) if rel else "(no matches)"
-        if truncated:
-            result += f"\n[... truncated to {MAX_GLOB_RESULTS} results]"
-        return _cap_output(result)
-
-    elif name == "bash":
-        cmd = params["command"]
-        blocked = ["rm ", "mv ", "> ", ">> ", "chmod", "chown", "sudo", "dd "]
-        if any(b in cmd for b in blocked):
-            return "Error: write/delete commands blocked in eval mode"
-        try:
-            result = subprocess.run(
-                cmd, shell=True, capture_output=True, text=True,
-                timeout=60, cwd=workspace,
-            )
-            output = (result.stdout + result.stderr)[:MAX_BASH_OUTPUT]
-            return output if output else "(no output)"
-        except subprocess.TimeoutExpired:
-            return "Error: command timed out"
-
-    elif name == "submit_answer":
-        return "ANSWER_SUBMITTED"
-
-    return f"Error: unknown tool '{name}'"
+    print("[build] All images built successfully.")
 
 
 # ---------------------------------------------------------------------------
-# Verification
+# Prompt construction
 # ---------------------------------------------------------------------------
 
-def verify(answer: str, vtype: str, values: list) -> bool:
-    low = answer.lower()
-    if vtype == "contains_all":
-        return all(v.lower() in low for v in values)
-    if vtype == "contains_any":
-        return any(v.lower() in low for v in values)
-    if vtype == "regex_all":
-        return all(re.search(v, answer, re.IGNORECASE) for v in values)
-    if vtype == "regex_any":
-        return any(re.search(v, answer, re.IGNORECASE) for v in values)
-    return True
+
+def build_prompt(task: dict, indexer: dict, mode: str) -> str:
+    parts = []
+
+    # Per-mode system prompt takes precedence over top-level
+    mode_cfg = indexer.get("modes", {}).get(mode, {})
+    system = mode_cfg.get("system_prompt_extra", indexer.get("system_prompt_extra", ""))
+
+    if system.strip():
+        parts.append(system.strip())
+
+    parts.append(task["prompt"].strip())
+
+    return "\n\n".join(parts)
 
 
 # ---------------------------------------------------------------------------
-# Agent loop
+# Job execution
 # ---------------------------------------------------------------------------
 
-BASE_SYSTEM = """\
-You are a code navigation agent working on a codebase.
-All file paths are relative to the workspace root.
-Use the available tools to complete the task efficiently — minimize tool calls while ensuring accuracy.
-You have a limited context window (~200K tokens). Prefer targeted queries over broad ones — \
-large tool outputs consume your budget and older results will be truncated.
-When you have found the answer, call submit_answer with your complete findings."""
 
+def run_job(
+    task: dict,
+    indexer: dict,
+    mode: str,
+    run_num: int,
+    env_vars: dict[str, str],
+    schema_json: str,
+    timeout: int,
+) -> dict:
+    prompt = build_prompt(task, indexer, mode)
+    job_label = f"{task['id']}/{indexer['name']}/{mode}/run{run_num}"
 
-def _estimate_message_chars(messages):
-    """Rough estimate of total character count in messages."""
-    total = 0
-    for msg in messages:
-        content = msg.get("content", "")
-        if isinstance(content, str):
-            total += len(content)
-        elif isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict):
-                    total += len(block.get("text", ""))
-                    total += len(block.get("content", ""))
-                    total += len(json.dumps(block.get("input", {}))) if block.get("input") else 0
-    return total
-
-
-def _truncate_messages(messages):
-    """Truncate old tool results when total message size exceeds budget.
-
-    Preserves the first message (task prompt) and the most recent 2 turns.
-    Replaces tool_result content in older messages with a short placeholder.
-    """
-    if _estimate_message_chars(messages) <= MAX_CONTEXT_CHARS:
-        return messages
-
-    # Keep first message + last 4 messages (2 turns = assistant + user each)
-    protected = {0} | {len(messages) - i - 1 for i in range(min(4, len(messages)))}
-
-    truncated = []
-    for i, msg in enumerate(messages):
-        if i in protected:
-            truncated.append(msg)
-            continue
-
-        content = msg.get("content")
-        if isinstance(content, list):
-            new_content = []
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "tool_result":
-                    c = block.get("content", "")
-                    if len(c) > 200:
-                        new_content.append({**block, "content": TRUNCATED_RESULT_PLACEHOLDER})
-                    else:
-                        new_content.append(block)
-                else:
-                    new_content.append(block)
-            truncated.append({**msg, "content": new_content})
-        else:
-            truncated.append(msg)
-
-    return truncated
-
-
-def run_task(
-    client: UnifiedClient,
-    task: Task,
-    indexer: Indexer,
-    workspace: str,
-    model: str,
-    run_number: int,
-    temperature: float = 0.0,
-) -> RunResult:
-    system = BASE_SYSTEM
-    if indexer.system_prompt_extra:
-        system += "\n\n" + indexer.system_prompt_extra
-
-    # Merge base tools with any indexer-provided tools
-    tools = list(TOOL_DEFS)
-    if indexer.tool_module:
-        tools.extend(indexer.tool_module.get_tool_defs())
-
-    messages = [{"role": "user", "content": task.prompt}]
-
-    total_input = 0
-    total_output = 0
-    total_cache_read = 0
-    peak_input = 0
-    tool_calls = []
-    turns = 0
-    answer = ""
-    error = None
-
-    start = time.monotonic()
-
+    # Write prompt to temp file (avoid ARG_MAX / shell escaping)
+    prompt_file = tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False)
     try:
-        while turns < task.max_turns:
-            turns += 1
+        prompt_file.write(prompt)
+        prompt_file.flush()
+        prompt_file.close()
 
-            # Truncate old tool results if context is getting large
-            cur_messages = _truncate_messages(messages)
+        mode_cfg = indexer["modes"][mode]
+        cmd = ["docker", "run", "--rm"]
 
-            # Nudge agent to wrap up near the end
-            if turns >= task.max_turns - 1:
-                cur_messages = list(cur_messages)
-                cur_messages.append({
-                    "role": "user",
-                    "content": (
-                        "You have 1 turn left. Call submit_answer NOW with your "
-                        "best answer based on what you've found so far. Do not "
-                        "make any more tool calls except submit_answer."
-                    ),
-                })
+        # Environment variables
+        for key in ("IS_SANDBOX", "ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL",
+                     "CLAUDE_CODE_USE_BEDROCK", "AWS_BEARER_TOKEN_BEDROCK", "AWS_REGION"):
+            val = env_vars.get(key, "")
+            if val:
+                cmd.extend(["-e", f"{key}={val}"])
 
-            # Retry with exponential backoff + jitter on rate limits
-            response = None
-            for attempt in range(5):
-                try:
-                    response = client.create_message(
-                        model=model,
-                        max_tokens=4096,
-                        system=system,
-                        tools=tools,
-                        messages=cur_messages,
-                        temperature=temperature,
-                    )
-                    break
-                except Exception as e:
-                    is_rate_limit = (
-                        (isinstance(e, RuntimeError) and "429" in str(e)) or
-                        (_anthropic_mod and isinstance(e, _anthropic_mod.RateLimitError))
-                    )
-                    if is_rate_limit and attempt < 4:
-                        wait = 2 ** attempt * 5 * random.uniform(0.8, 1.5)
-                        print(f"\n         Rate limited, waiting {wait:.0f}s...", end="", flush=True)
-                        time.sleep(wait)
-                    else:
-                        raise
-            if response is None:
-                raise RuntimeError("Failed after 5 retries")
+        # Indexer-specific volume mounts
+        for mount in mode_cfg.get("mounts", []):
+            ro = ":ro" if mount.get("readonly") else ""
+            cmd.extend(["-v", f"{mount['src']}:{mount['dst']}{ro}"])
 
-            total_input += response.input_tokens
-            total_output += response.output_tokens
-            total_cache_read += response.cache_read_tokens
-            peak_input = max(peak_input, response.input_tokens)
+        # Prompt file mount
+        cmd.extend(["-v", f"{prompt_file.name}:/tmp/prompt.md:ro"])
 
-            tool_uses = [b for b in response.content if b.type == "tool_use"]
-            text_blocks = [b for b in response.content if b.type == "text"]
+        # Image + claude command
+        claude_cmd = (
+            f"claude -p --output-format json "
+            f"--json-schema '{schema_json}' "
+            f"--dangerously-skip-permissions "
+            f"< /tmp/prompt.md"
+        )
+        cmd.extend([mode_cfg["image"], "bash", "-c", claude_cmd])
 
-            if not tool_uses:
-                if text_blocks:
-                    answer = text_blocks[0].text
-                break
+        print(f"[run] Starting {job_label}")
+        t0 = time.time()
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout,
+        )
+        wall_ms = int((time.time() - t0) * 1000)
 
-            tool_results = []
-            for tu in tool_uses:
-                if tu.name == "submit_answer":
-                    answer = tu.input.get("answer", "")
-                    tool_calls.append(ToolCall(
-                        name="submit_answer", input=tu.input,
-                        output_bytes=0, duration_ms=0,
-                    ))
-                    tool_results.append({
-                        "type": "tool_result",
-                        "tool_use_id": tu.id,
-                        "content": "Answer submitted.",
-                    })
-                else:
-                    t0 = time.monotonic()
-                    result_text = execute_tool(tu.name, tu.input, workspace, indexer)
-                    dt = int((time.monotonic() - t0) * 1000)
+        stdout_raw = result.stdout or ""
 
-                    tool_calls.append(ToolCall(
-                        name=tu.name,
-                        input=tu.input,
-                        output_bytes=len(result_text.encode()),
-                        duration_ms=dt,
-                    ))
-                    tool_results.append({
-                        "type": "tool_result",
-                        "tool_use_id": tu.id,
-                        "content": result_text,
-                    })
+        # Check for non-zero exit code
+        if result.returncode != 0:
+            stderr_tail = (result.stderr or "").strip().splitlines()[-3:]
+            stderr_msg = "\n    ".join(stderr_tail) if stderr_tail else "(no stderr)"
+            print(f"[run] FAILED {job_label} (exit {result.returncode}, {wall_ms}ms)")
+            print(f"    {stderr_msg}")
+            return {
+                "task_id": task["id"],
+                "level": task.get("level"),
+                "indexer": indexer["name"],
+                "mode": mode,
+                "run": run_num,
+                "answer": "",
+                "key_findings": [],
+                "raw_stdout": stdout_raw,
+                "usage": {},
+                "cost_usd": 0,
+                "wall_time_ms": wall_ms,
+                "status": f"exit_{result.returncode}",
+            }
 
-            # Serialize assistant content for message history
-            assistant_content = []
-            for block in response.content:
-                if block.type == "text":
-                    assistant_content.append({"type": "text", "text": block.text})
-                elif block.type == "tool_use":
-                    assistant_content.append({
-                        "type": "tool_use",
-                        "id": block.id,
-                        "name": block.name,
-                        "input": block.input,
-                    })
+        # Parse Claude CLI JSON envelope.
+        # --output-format json returns:
+        #   { type: "result", structured_output: {...}, usage: {...}, total_cost_usd: N, ... }
+        try:
+            raw = json.loads(stdout_raw)
+            so = raw.get("structured_output", {})
+            structured = json.loads(so) if isinstance(so, str) else (so or {})
+        except (json.JSONDecodeError, TypeError):
+            print(f"[run] PARSE ERROR {job_label} ({wall_ms}ms)")
+            print(f"    stdout: {stdout_raw[:300]}")
+            return {
+                "task_id": task["id"],
+                "level": task.get("level"),
+                "indexer": indexer["name"],
+                "mode": mode,
+                "run": run_num,
+                "answer": "",
+                "key_findings": [],
+                "raw_stdout": stdout_raw,
+                "usage": {},
+                "cost_usd": 0,
+                "wall_time_ms": wall_ms,
+                "status": "parse_error",
+            }
 
-            messages.append({"role": "assistant", "content": assistant_content})
-            messages.append({"role": "user", "content": tool_results})
+        answer = structured.get("answer", "")
+        status = "ok" if answer else "empty"
+        if status == "empty":
+            keys = list(raw.keys()) if isinstance(raw, dict) else type(raw).__name__
+            print(f"[run] Finished {job_label} ({wall_ms}ms) [empty] — envelope keys: {keys}")
+            print(f"    stdout preview: {stdout_raw[:300]}")
+        else:
+            print(f"[run] Finished {job_label} ({wall_ms}ms) [ok]")
 
-            if answer:
-                break
+        return {
+            "task_id": task["id"],
+            "level": task.get("level"),
+            "indexer": indexer["name"],
+            "mode": mode,
+            "run": run_num,
+            "answer": answer,
+            "key_findings": structured.get("key_findings", []),
+            "raw_stdout": stdout_raw,
+            "usage": raw.get("usage", {}),
+            "cost_usd": raw.get("total_cost_usd", 0),
+            "wall_time_ms": wall_ms,
+            "status": status,
+        }
 
+    except subprocess.TimeoutExpired as e:
+        print(f"[run] TIMEOUT {job_label}")
+        return {
+            "task_id": task["id"],
+            "level": task.get("level"),
+            "indexer": indexer["name"],
+            "mode": mode,
+            "run": run_num,
+            "answer": "",
+            "key_findings": [],
+            "raw_stdout": (e.stdout or "") if hasattr(e, "stdout") else "",
+            "usage": {},
+            "cost_usd": 0,
+            "wall_time_ms": timeout * 1000,
+            "status": "timeout",
+        }
     except Exception as e:
-        error = str(e)
+        print(f"[run] ERROR {job_label}: {e}")
+        return {
+            "task_id": task["id"],
+            "level": task.get("level"),
+            "indexer": indexer["name"],
+            "mode": mode,
+            "run": run_num,
+            "answer": "",
+            "key_findings": [],
+            "raw_stdout": "",
+            "usage": {},
+            "cost_usd": 0,
+            "wall_time_ms": 0,
+            "status": f"error: {e}",
+        }
+    finally:
+        os.unlink(prompt_file.name)
 
-    wall_time = int((time.monotonic() - start) * 1000)
-    correct = verify(answer, task.verify_type, task.verify_values) if answer else False
 
-    return RunResult(
-        task_id=task.id,
-        indexer=indexer.name,
-        run_number=run_number,
-        input_tokens=total_input,
-        output_tokens=total_output,
-        cache_read_tokens=total_cache_read,
-        peak_input_tokens=peak_input,
-        tool_calls=tool_calls,
-        wall_time_ms=wall_time,
-        turns=turns,
-        answer=answer,
-        correct=correct,
-        error=error,
+# ---------------------------------------------------------------------------
+# LLM judge verification
+# ---------------------------------------------------------------------------
+
+JUDGE_SCHEMA = json.dumps({
+    "type": "object",
+    "required": ["judgments"],
+    "additionalProperties": False,
+    "properties": {
+        "judgments": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["task_id", "mode", "run", "grade", "reasoning"],
+                "additionalProperties": False,
+                "properties": {
+                    "task_id": {"type": "string"},
+                    "mode": {"type": "string"},
+                    "run": {"type": "integer"},
+                    "grade": {"type": "string", "enum": ["pass", "partial", "fail"]},
+                    "reasoning": {"type": "string"},
+                },
+            },
+        }
+    },
+}, separators=(",", ":"))
+
+JUDGE_MAX_PROMPT_CHARS = 60_000
+
+
+def load_answer_key(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    data = yaml.safe_load(path.read_text())
+    return data.get("tasks", {}) if isinstance(data, dict) else {}
+
+
+def grade_for_result(result: dict) -> str:
+    grade = result.get("grade")
+    if grade in {"pass", "partial", "fail"}:
+        return grade
+    if "correct" in result:
+        return "pass" if result["correct"] else "fail"
+    return "fail"
+
+
+def grade_mark(grade: str) -> str:
+    return {
+        "pass": "P",
+        "partial": "~",
+        "fail": "F",
+    }.get(grade, "?")
+
+
+def estimate_judge_item_size(response: dict, task: dict, key: dict) -> int:
+    facts = key.get("key_facts", [])
+    return (
+        len(task.get("description", ""))
+        + len(task.get("prompt", ""))
+        + len(key.get("summary", ""))
+        + sum(len(fact) for fact in facts)
+        + len(response.get("answer", "") or "")
+        + 500
     )
 
 
-# ---------------------------------------------------------------------------
-# Indexer setup
-# ---------------------------------------------------------------------------
+def chunk_judge_responses(responses: list[dict], tasks_by_id: dict[str, dict], answer_key: dict) -> list[list[dict]]:
+    batches: list[list[dict]] = []
+    batch: list[dict] = []
+    batch_chars = 0
 
-def setup_indexer(indexer: Indexer, workspace: str):
-    if indexer.setup_command:
-        print(f"  Setting up '{indexer.name}'...")
-        cmd = indexer.setup_command.replace("{workspace}", workspace)
-        result = subprocess.run(
-            cmd, shell=True, capture_output=True, text=True,
-            timeout=120, cwd=workspace,
-        )
-        if result.returncode != 0:
-            print(f"  Warning: setup failed: {result.stderr[:500]}")
-        else:
-            print(f"  Done. {result.stdout.strip()}")
+    for response in responses:
+        task = tasks_by_id.get(response["task_id"], {})
+        key = answer_key.get(response["task_id"], {})
+        item_chars = estimate_judge_item_size(response, task, key)
+        if batch and batch_chars + item_chars > JUDGE_MAX_PROMPT_CHARS:
+            batches.append(batch)
+            batch = []
+            batch_chars = 0
+        batch.append(response)
+        batch_chars += item_chars
 
-    if indexer.tool_module_path:
-        print(f"  Loading tool module for '{indexer.name}'...")
-        # Resolve relative to script dir
-        script_dir = Path(__file__).resolve().parent
-        mod_path = script_dir / indexer.tool_module_path
-        spec = importlib.util.spec_from_file_location(
-            f"tool_module_{indexer.name}", str(mod_path),
-        )
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        indexer.tool_module = mod
+    if batch:
+        batches.append(batch)
 
-        t0 = time.monotonic()
-        indexer.tool_context = mod.setup(workspace, indexer.tool_config)
-        dt = time.monotonic() - t0
-        print(f"  Tool module loaded in {dt:.1f}s")
-
-        # Cache the tool names this module provides
-        indexer.tool_names = {td["name"] for td in mod.get_tool_defs()}
+    return batches
 
 
-# ---------------------------------------------------------------------------
-# Serialization
-# ---------------------------------------------------------------------------
-
-def result_to_dict(r: RunResult) -> dict:
-    return {
-        "task_id": r.task_id,
-        "indexer": r.indexer,
-        "run_number": r.run_number,
-        "input_tokens": r.input_tokens,
-        "output_tokens": r.output_tokens,
-        "cache_read_tokens": r.cache_read_tokens,
-        "total_tokens": r.input_tokens + r.output_tokens,
-        "peak_input_tokens": r.peak_input_tokens,
-        "tool_call_count": len(r.tool_calls),
-        "tool_calls": [
-            {
-                "name": tc.name,
-                "input": tc.input,
-                "output_bytes": tc.output_bytes,
-                "duration_ms": tc.duration_ms,
-            }
-            for tc in r.tool_calls
-        ],
-        "wall_time_ms": r.wall_time_ms,
-        "turns": r.turns,
-        "answer": r.answer,
-        "correct": r.correct,
-        "error": r.error,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Reporting
-# ---------------------------------------------------------------------------
-
-def _stddev(values):
-    """Population standard deviation."""
-    if len(values) < 2:
-        return 0.0
-    mean = sum(values) / len(values)
-    return math.sqrt(sum((v - mean) ** 2 for v in values) / len(values))
-
-
-def _per_run_correct(runs, tasks):
-    """Group runs by run_number and return per-run correct counts."""
-    by_run = defaultdict(list)
-    for r in runs:
-        by_run[r["run_number"]].append(r)
-    return [sum(1 for r in by_run[k] if r["correct"]) for k in sorted(by_run)]
+def build_judge_prompt(
+    indexer_name: str,
+    responses: list[dict],
+    tasks_by_id: dict[str, dict],
+    answer_key: dict,
+) -> str:
+    parts = [
+        "You are an eval judge. Compare each agent answer against the task prompt and "
+        "the answer key, then return one judgment per response.",
+        "",
+        "Grade rubric:",
+        "- pass: the answer substantially satisfies the task, captures the required files/functions/relationships, and has no material factual errors. Small line-number drift is fine.",
+        "- partial: the answer contains some correct substance but misses required pieces, gives too few examples, or includes notable mistakes.",
+        "- fail: the answer is empty, mostly wrong, or does not answer the task.",
+        "",
+        "Judging rules:",
+        "- Treat the answer key as authoritative, but not necessarily exhaustive.",
+        "- When a task asks for a minimum number of examples, accept other correct examples; do not require the exact examples listed in the answer key.",
+        "- Material false statements should reduce the grade, usually to partial or fail.",
+        "- Return exactly one judgment for every task block below.",
+        "",
+    ]
+    for r in responses:
+        task_id = r["task_id"]
+        mode = r["mode"]
+        run = r["run"]
+        task = tasks_by_id.get(task_id, {})
+        key = answer_key.get(task_id, {})
+        parts.append(f"--- Task: {task_id} | Mode: {mode} | Run: {run} | Indexer: {indexer_name} ---")
+        parts.append(f"TASK DESCRIPTION: {task.get('description', 'N/A')}")
+        parts.append(f"TASK PROMPT: {task.get('prompt', '').strip() or 'N/A'}")
+        parts.append(f"ANSWER KEY summary: {key.get('summary', 'N/A')}")
+        parts.append(f"ANSWER KEY facts:")
+        for fact in key.get("key_facts", []):
+            parts.append(f"  - {fact}")
+        if not key.get("key_facts"):
+            parts.append("  - N/A")
+        parts.append("AGENT ANSWER:")
+        parts.append(r.get("answer", "") or "<empty>")
+        parts.append("")
+    return "\n".join(parts)
 
 
-def print_summary(results: list, indexer_names: list):
-    by_indexer = defaultdict(list)
+def run_llm_judge(
+    results: list[dict],
+    tasks: list[dict],
+    answer_key: dict,
+    env_vars: dict[str, str],
+    timeout: int = 120,
+) -> dict[tuple[str, str, str, int], dict]:
+    """Run Sonnet judge calls and return {(task_id, indexer, mode, run): judgment}."""
+    if not answer_key:
+        print("[judge] No answer key found, skipping LLM judge.")
+        return {}
+
+    from collections import defaultdict
+
+    tasks_by_id = {task["id"]: task for task in tasks}
+    by_indexer: dict[str, list[dict]] = defaultdict(list)
     for r in results:
         by_indexer[r["indexer"]].append(r)
 
-    names = [n for n in indexer_names if n in by_indexer]
-    if not names:
-        return
+    judgments: dict[tuple[str, str, str, int], dict] = {}
 
-    # Check if we have multiple runs per task (for variance display)
-    run_numbers = {r["run_number"] for r in results}
-    multi_run = len(run_numbers) > 1
+    for indexer_name, responses in by_indexer.items():
+        batches = chunk_judge_responses(responses, tasks_by_id, answer_key)
+        for batch_num, batch in enumerate(batches, start=1):
+            prompt = build_judge_prompt(indexer_name, batch, tasks_by_id, answer_key)
+            prompt_file = tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False)
+            try:
+                prompt_file.write(prompt)
+                prompt_file.flush()
+                prompt_file.close()
 
-    print("\n" + "=" * 80)
-    print("SUMMARY")
-    print("=" * 80)
+                claude_cmd = (
+                    f"claude -p --output-format json "
+                    f"--json-schema '{JUDGE_SCHEMA}' "
+                    f"--model sonnet "
+                    f"--dangerously-skip-permissions "
+                    f"< /tmp/judge_prompt.md"
+                )
+                cmd = ["docker", "run", "--rm"]
+                for ekey in ("IS_SANDBOX", "CLAUDE_CODE_USE_BEDROCK",
+                             "AWS_BEARER_TOKEN_BEDROCK", "AWS_REGION"):
+                    val = env_vars.get(ekey, "")
+                    if val:
+                        cmd.extend(["-e", f"{ekey}={val}"])
+                cmd.extend(["-v", f"{prompt_file.name}:/tmp/judge_prompt.md:ro"])
+                cmd.extend(["eval-base", "bash", "-c", claude_cmd])
 
-    col_w = 22 if not multi_run else 30
-    header = f"{'Metric':<28}" + "".join(f"{n:>{col_w}}" for n in names)
-    print(header)
-    print("-" * len(header))
+                print(
+                    f"[judge] Evaluating {indexer_name} batch {batch_num}/{len(batches)} "
+                    f"({len(batch)} responses)..."
+                )
+                t0 = time.time()
+                result = subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=timeout,
+                )
+                wall = time.time() - t0
+                print(f"[judge] {indexer_name} batch {batch_num} done ({wall:.0f}s)")
 
-    def _fmt_with_stddev(val, values, is_pct=False):
-        """Format a value, appending ±stddev when multi-run and stddev > 0."""
-        sd = _stddev(values) if multi_run else 0.0
-        if is_pct:
-            if sd > 0:
-                return f"{val:.0f}% ±{sd:.0f}"
-            return f"{val:.0f}%"
-        if sd > 0:
-            return f"{val:,.0f} ±{sd:,.0f}"
-        return f"{val:,.0f}"
+                if result.returncode != 0:
+                    print(f"[judge] ERROR {indexer_name} batch {batch_num}: exit {result.returncode}")
+                    print(f"    {(result.stderr or '')[:300]}")
+                    continue
 
-    # Collect task IDs for per-run accuracy breakdown
-    task_ids = list(dict.fromkeys(r["task_id"] for r in results))
+                raw = json.loads(result.stdout)
+                so = raw.get("structured_output", {})
+                structured = json.loads(so) if isinstance(so, str) else (so or {})
 
-    metrics = [
-        ("Avg total tokens", lambda runs: [r["total_tokens"] for r in runs]),
-        ("Avg input tokens", lambda runs: [r["input_tokens"] for r in runs]),
-        ("Avg output tokens", lambda runs: [r["output_tokens"] for r in runs]),
-        ("Avg peak context", lambda runs: [r.get("peak_input_tokens", 0) for r in runs]),
-        ("Avg tool calls", lambda runs: [r["tool_call_count"] for r in runs]),
-        ("Avg turns", lambda runs: [r["turns"] for r in runs]),
-        ("Avg wall time (ms)", lambda runs: [r["wall_time_ms"] for r in runs]),
-    ]
+                for j in structured.get("judgments", []):
+                    key = (j["task_id"], indexer_name, j["mode"], j["run"])
+                    judgments[key] = j
 
-    baseline_vals = {}
-    for label, values_fn in metrics:
-        row = f"{label:<28}"
-        for i, name in enumerate(names):
-            values = values_fn(by_indexer[name])
-            val = sum(values) / len(values)
-            if i == 0:
-                baseline_vals[label] = val
-            base = baseline_vals[label]
-            formatted = _fmt_with_stddev(val, values)
-            if i > 0 and base > 0:
-                delta_pct = (val - base) / base * 100
-                sign = "+" if delta_pct >= 0 else ""
-                row += f"{formatted + ' (' + sign + f'{delta_pct:.0f}%)':>{col_w}}"
-            else:
-                row += f"{formatted:>{col_w}}"
-        print(row)
+            except (subprocess.TimeoutExpired, json.JSONDecodeError, Exception) as e:
+                print(f"[judge] ERROR {indexer_name} batch {batch_num}: {e}")
+            finally:
+                os.unlink(prompt_file.name)
 
-    # Accuracy row with per-run breakdown
-    label = "Accuracy (%)"
-    row = f"{label:<28}"
-    for i, name in enumerate(names):
-        runs = by_indexer[name]
-        val = sum(1 for r in runs if r["correct"]) / len(runs) * 100
-        if multi_run:
-            per_run = _per_run_correct(runs, task_ids)
-            breakdown = ",".join(str(c) for c in per_run)
-            formatted = f"{val:.0f}% ({breakdown})"
+    return judgments
+
+
+# ---------------------------------------------------------------------------
+# Job list generation
+# ---------------------------------------------------------------------------
+
+
+def build_jobs(
+    tasks: list[dict],
+    indexers: list[dict],
+    modes: list[str],
+    runs: int,
+    task_filter: str | list[str] | None = None,
+    indexer_filter: str | list[str] | None = None,
+) -> list[tuple]:
+    jobs = []
+    for task in tasks:
+        if task_filter:
+            allowed = [task_filter] if isinstance(task_filter, str) else task_filter
+            if task["id"] not in allowed:
+                continue
+        for indexer in indexers:
+            if indexer_filter:
+                allowed = [indexer_filter] if isinstance(indexer_filter, str) else indexer_filter
+                if indexer["name"] not in allowed:
+                    continue
+            for mode in modes:
+                if mode not in indexer.get("modes", {}):
+                    continue
+                for r in range(runs):
+                    jobs.append((task, indexer, mode, r))
+    return jobs
+
+
+# ---------------------------------------------------------------------------
+# Report generation
+# ---------------------------------------------------------------------------
+
+
+def generate_report(results: list[dict], tasks: list[dict]) -> str:
+    lines = []
+
+    modes_seen = sorted(set(r["mode"] for r in results))
+    for mode in modes_seen:
+        mode_results = [r for r in results if r["mode"] == mode]
+        indexers_seen = sorted(set(r["indexer"] for r in mode_results))
+
+        lines.append(f"\n{'═' * 2} {mode} {'═' * 60}")
+
+        # Header
+        col_w = 20
+        header = " " * 25
+        for idx_name in indexers_seen:
+            header += f"{idx_name:<{col_w}}"
+        lines.append(header)
+
+        # Outcome rates
+        row = f"  {'pass_rate':<23}"
+        for idx_name in indexers_seen:
+            idx_results = [r for r in mode_results if r["indexer"] == idx_name]
+            passed = sum(1 for r in idx_results if grade_for_result(r) == "pass")
+            total = len(idx_results)
+            pct = f"{passed / total * 100:.0f}%" if total else "N/A"
+            cell = f"{pct} ({passed}/{total})"
+            row += f"{cell:<{col_w}}"
+        lines.append(row)
+
+        row = f"  {'partial_rate':<23}"
+        for idx_name in indexers_seen:
+            idx_results = [r for r in mode_results if r["indexer"] == idx_name]
+            partial = sum(1 for r in idx_results if grade_for_result(r) == "partial")
+            total = len(idx_results)
+            pct = f"{partial / total * 100:.0f}%" if total else "N/A"
+            cell = f"{pct} ({partial}/{total})"
+            row += f"{cell:<{col_w}}"
+        lines.append(row)
+
+        row = f"  {'fail_rate':<23}"
+        for idx_name in indexers_seen:
+            idx_results = [r for r in mode_results if r["indexer"] == idx_name]
+            failed = sum(1 for r in idx_results if grade_for_result(r) == "fail")
+            total = len(idx_results)
+            pct = f"{failed / total * 100:.0f}%" if total else "N/A"
+            cell = f"{pct} ({failed}/{total})"
+            row += f"{cell:<{col_w}}"
+        lines.append(row)
+
+        # Avg tokens
+        row = f"  {'avg_tokens':<23}"
+        for idx_name in indexers_seen:
+            idx_results = [r for r in mode_results if r["indexer"] == idx_name]
+            tokens = [
+                r.get("usage", {}).get("input_tokens", 0)
+                + r.get("usage", {}).get("output_tokens", 0)
+                for r in idx_results
+            ]
+            avg = sum(tokens) // len(tokens) if tokens else 0
+            row += f"{avg:<{col_w},}"
+        lines.append(row)
+
+        # Avg wall time
+        row = f"  {'avg_wall_time':<23}"
+        for idx_name in indexers_seen:
+            idx_results = [r for r in mode_results if r["indexer"] == idx_name]
+            times = [r.get("wall_time_ms", 0) for r in idx_results]
+            avg_s = sum(times) / len(times) / 1000 if times else 0
+            cell = f"{avg_s:.0f}s"
+            row += f"{cell:<{col_w}}"
+        lines.append(row)
+
+        # Avg cost
+        row = f"  {'avg_cost':<23}"
+        for idx_name in indexers_seen:
+            idx_results = [r for r in mode_results if r["indexer"] == idx_name]
+            costs = [r.get("cost_usd", 0) for r in idx_results]
+            avg_c = sum(costs) / len(costs) if costs else 0
+            cell = f"${avg_c:.3f}"
+            row += f"{cell:<{col_w}}"
+        lines.append(row)
+
+        # Per-task breakdown
+        lines.append("")
+        lines.append("  Per-task (P=pass, ~=partial, F=fail):")
+        task_ids = []
+        for task in tasks:
+            if any(r["task_id"] == task["id"] for r in mode_results):
+                task_ids.append(task["id"])
+
+        max_tid = max(len(tid) for tid in task_ids) if task_ids else 10
+        for tid in task_ids:
+            row = f"    {tid:<{max_tid + 2}}"
+            for idx_name in indexers_seen:
+                task_runs = sorted(
+                    [r for r in mode_results if r["task_id"] == tid and r["indexer"] == idx_name],
+                    key=lambda r: r["run"],
+                )
+                marks = " ".join(grade_mark(grade_for_result(r)) for r in task_runs)
+                row += f"{marks:<{col_w}}"
+            lines.append(row)
+
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Results I/O
+# ---------------------------------------------------------------------------
+
+
+def save_results(results: list[dict], results_dir: Path) -> Path:
+    results_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    path = results_dir / f"results-{ts}.json"
+    with open(path, "w") as f:
+        json.dump(results, f, indent=2)
+    latest = results_dir / "results-latest.json"
+    latest.unlink(missing_ok=True)
+    latest.symlink_to(path.name)
+    return path
+
+
+def load_results(path: Path) -> list[dict]:
+    with open(path) as f:
+        return json.load(f)
+
+
+# ---------------------------------------------------------------------------
+# Actions
+# ---------------------------------------------------------------------------
+
+
+def action_build(_args: argparse.Namespace) -> int:
+    build_images(skip=False)
+    return 0
+
+
+def action_run(args: argparse.Namespace) -> int:
+    # Load config first (needed for interactive prompts)
+    env_vars = load_env(DOCKERFILES_DIR / ".env")
+
+    # Validate credentials
+    if not env_vars.get("AWS_BEARER_TOKEN_BEDROCK") and not env_vars.get("ANTHROPIC_API_KEY"):
+        env_file = DOCKERFILES_DIR / ".env"
+        if not env_file.exists():
+            print(f"[eval] ERROR: No .env file found. Copy .env.example → .env and fill in credentials.")
         else:
-            formatted = f"{val:.0f}%"
-        row += f"{formatted:>{col_w}}"
-    print(row)
+            print(f"[eval] ERROR: No API credentials found in {env_file}")
+            print(f"       Set AWS_BEARER_TOKEN_BEDROCK (Bedrock) or ANTHROPIC_API_KEY (direct).")
+        return 1
 
-    # Per-task breakdown
-    print(f"\n{'Task':<28}" + "".join(f"{'calls':>8}{'tok':>8}{'ok':>6}" for _ in names))
-    print(f"{'':28}" + "".join(f"{n:>22}" for n in names))
-    print("-" * (28 + 22 * len(names)))
+    tasks = load_tasks(TASKS_FILE)
+    workspace = args.workspace or os.environ.get("EVAL_WORKSPACE", "")
+    indexers = load_indexers(INDEXERS_DIR, workspace)
+    schema_json = load_schema(SCHEMA_FILE)
 
-    for tid in task_ids:
-        row = f"{tid:<28}"
-        for name in names:
-            task_runs = [r for r in results if r["task_id"] == tid and r["indexer"] == name]
-            if task_runs:
-                avg_calls = sum(r["tool_call_count"] for r in task_runs) / len(task_runs)
-                avg_tok = sum(r["total_tokens"] for r in task_runs) / len(task_runs)
-                correct = sum(1 for r in task_runs if r["correct"])
-                row += f"{avg_calls:>8.1f}{avg_tok:>8.0f}{correct}/{len(task_runs):>4}"
-            else:
-                row += f"{'N/A':>22}"
-        print(row)
+    # Resolve mode (interactive if not provided)
+    if hasattr(args, "mode") and args.mode:
+        mode_arg = args.mode
+    else:
+        mode_arg = prompt_choice("Select eval mode:", list(MODES), MODES)
+
+    if mode_arg == "all":
+        run_modes = ["indexer-only", "with-source"]
+    else:
+        run_modes = [mode_arg]
+
+    # Resolve indexer (interactive if not provided via --indexer)
+    indexer_filter = args.indexer
+    if not indexer_filter:
+        # Show only indexers that have at least one matching mode
+        available = [
+            idx["name"] for idx in indexers
+            if any(m in idx.get("modes", {}) for m in run_modes)
+        ]
+        if len(available) > 1:
+            selected = prompt_multi_choice(
+                "Select indexer(s):",
+                available,
+                {idx["name"]: ", ".join(idx.get("modes", {}).keys()) for idx in indexers},
+            )
+            if len(selected) < len(available):
+                indexer_filter = selected  # list of names
+            # else: None means all
+
+    # Resolve tasks (interactive if not provided via --task-id)
+    task_filter = args.task_id
+    if not task_filter:
+        task_ids = [t["id"] for t in tasks]
+        task_descs = {t["id"]: t.get("description", "") for t in tasks}
+        selected_tasks = prompt_multi_choice("Select task(s):", task_ids, task_descs)
+        if len(selected_tasks) < len(task_ids):
+            task_filter = selected_tasks  # list of ids
+
+    # Build images unless skipped
+    build_images(skip=args.skip_build)
+
+    # Build job list
+    jobs = build_jobs(
+        tasks, indexers, run_modes, args.runs,
+        task_filter=task_filter,
+        indexer_filter=indexer_filter,
+    )
+
+    if not jobs:
+        print("[eval] No jobs to run. Check --task-id, --indexer, and mode filters.")
+        return 1
+
+    print(f"\n[eval] Running {len(jobs)} jobs (max_parallel={args.max_parallel})")
+
+    # Execute in parallel
+    results = []
+    with ThreadPoolExecutor(max_workers=args.max_parallel) as pool:
+        futures = {
+            pool.submit(
+                run_job, job[0], job[1], job[2], job[3],
+                env_vars, schema_json, args.timeout,
+            ): job
+            for job in jobs
+        }
+        for future in as_completed(futures):
+            try:
+                result = future.result()
+            except Exception as e:
+                job = futures[future]
+                result = {
+                    "task_id": job[0]["id"],
+                    "indexer": job[1]["name"],
+                    "mode": job[2],
+                    "run": job[3],
+                    "answer": "",
+                    "key_findings": [],
+                    "usage": {},
+                    "cost_usd": 0,
+                    "wall_time_ms": 0,
+                    "status": f"error: {e}",
+                }
+            results.append(result)
+
+    # Verify
+    run_verification(results, tasks, env_vars)
+
+    # Save
+    path = save_results(results, RESULTS_DIR)
+    print(f"\n[eval] Results saved to {path}")
+
+    # Report
+    print(generate_report(results, tasks))
+
+    return 0
+
+
+def run_verification(
+    results: list[dict],
+    tasks: list[dict],
+    env_vars: dict[str, str] | None = None,
+) -> None:
+    """Apply verification to results. Mutates results in-place."""
+    answer_key = load_answer_key(ANSWER_KEY_FILE)
+    if not answer_key:
+        raise FileNotFoundError(f"No answer key found at {ANSWER_KEY_FILE}")
+
+    judgments = run_llm_judge(results, tasks, answer_key, env_vars or {})
+    for r in results:
+        key = (r["task_id"], r["indexer"], r["mode"], r["run"])
+        j = judgments.get(key)
+        if j:
+            r["grade"] = j["grade"]
+            r["correct"] = j["grade"] == "pass"
+            r["llm_reasoning"] = j["reasoning"]
+        else:
+            r["grade"] = "fail"
+            r["correct"] = False
+            r["llm_reasoning"] = "no judgment returned"
+
+
+def action_report(args: argparse.Namespace) -> int:
+    if args.results:
+        path = Path(args.results)
+    else:
+        path = RESULTS_DIR / "results-latest.json"
+
+    if not path.exists():
+        print(f"[report] No results file found at {path}")
+        return 1
+
+    results = load_results(path)
+    tasks = load_tasks(TASKS_FILE)
+
+    env_vars = load_env(DOCKERFILES_DIR / ".env")
+    run_verification(results, tasks, env_vars)
+
+    print(generate_report(results, tasks))
+    return 0
 
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
-def main():
-    parser = argparse.ArgumentParser(description="Eval harness for code indexers")
-    parser.add_argument("--workspace", required=True, help="Path to codebase root")
-    parser.add_argument("--tasks", default="tasks", help="Task YAML file or directory")
-    parser.add_argument("--indexers", default="indexers", help="Indexer config file or directory")
-    parser.add_argument("--runs", type=int, default=3, help="Runs per task per indexer")
-    parser.add_argument("--model", default="sonnet", help="Model name or alias (sonnet/haiku/opus)")
-    parser.add_argument("--output", default="results", help="Output directory for results")
-    parser.add_argument("--task-id", help="Run only this task ID")
-    parser.add_argument("--indexer-name", help="Run only this indexer")
-    parser.add_argument("--temperature", type=float, default=0.3, help="Sampling temperature (0.3 default balances consistency and variance)")
-    parser.add_argument("--parallel", type=int, default=1, help="Max parallel runs (default 1, recommend 3-4)")
-    parser.add_argument("--results", help="Path to results.json (report only, no run)")
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Eval runner for indexer comparison")
+    sub = parser.add_subparsers(dest="action")
+
+    # build
+    sub.add_parser("build", help="Build all Docker images")
+
+    # run
+    run_p = sub.add_parser("run", help="Run eval tasks")
+    run_p.add_argument("mode", nargs="?", choices=list(MODES), default=None)
+    run_p.add_argument("--workspace", type=str, default="",
+                       help="Path to lighthouse checkout (for rust-symbols index)")
+    run_p.add_argument("--runs", type=int, default=1)
+    run_p.add_argument("--max-parallel", type=int, default=12)
+    run_p.add_argument("--task-id", type=str, default=None)
+    run_p.add_argument("--indexer", type=str, default=None)
+    run_p.add_argument("--timeout", type=int, default=600,
+                       help="Per-job timeout in seconds")
+    run_p.add_argument("--skip-build", action="store_true")
+    # report
+    report_p = sub.add_parser("report", help="Show results")
+    report_p.add_argument("--results", type=str, default=None)
+
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
     args = parser.parse_args()
 
-    # Report-only mode
-    if args.results:
-        with open(args.results) as f:
-            data = json.load(f)
-        indexer_names = list(dict.fromkeys(r["indexer"] for r in data))
-        print_summary(data, indexer_names)
-        return
+    if not args.action:
+        # Interactive mode
+        action = prompt_choice("Select action:", list(ACTIONS), ACTIONS)
+        if action == "build":
+            return action_build(args)
+        elif action == "run":
+            args.mode = None
+            args.workspace = ""
+            args.runs = 1
+            args.max_parallel = 12
+            args.task_id = None
+            args.indexer = None
+            args.timeout = 600
+            args.skip_build = False
+            return action_run(args)
+        elif action == "report":
+            args.results = None
+            return action_report(args)
+        return 0
 
-    model = MODEL_ALIASES.get(args.model, args.model)
-    client = UnifiedClient()
+    if args.action == "build":
+        return action_build(args)
+    elif args.action == "run":
+        return action_run(args)
+    elif args.action == "report":
+        return action_report(args)
 
-    # Resolve paths relative to the script's directory
-    script_dir = Path(__file__).resolve().parent
-    tasks_path = str(script_dir / args.tasks) if not Path(args.tasks).is_absolute() else args.tasks
-    indexers_path = str(script_dir / args.indexers) if not Path(args.indexers).is_absolute() else args.indexers
-
-    tasks = load_tasks(tasks_path)
-    indexers = load_indexers(indexers_path)
-
-    if args.task_id:
-        tasks = [t for t in tasks if t.id == args.task_id]
-    if args.indexer_name:
-        indexers = [i for i in indexers if i.name == args.indexer_name]
-
-    if not tasks:
-        print("No tasks found!")
-        sys.exit(1)
-    if not indexers:
-        print("No indexers found!")
-        sys.exit(1)
-
-    total_runs = len(tasks) * len(indexers) * args.runs
-    print(f"Eval: {len(tasks)} tasks x {len(indexers)} indexers x {args.runs} runs = {total_runs} runs")
-    print(f"Model: {model}")
-    print(f"Temperature: {args.temperature}")
-    print(f"Parallel: {args.parallel}")
-    print(f"Workspace: {args.workspace}\n")
-
-    for indexer in indexers:
-        setup_indexer(indexer, args.workspace)
-
-    # Build flat job list and indexer lookup
-    indexer_map = {i.name: i for i in indexers}
-    jobs = [
-        (task, indexer, run_num)
-        for task in tasks
-        for indexer in indexers
-        for run_num in range(1, args.runs + 1)
-    ]
-
-    all_results = []
-    output_dir = Path(args.output) if Path(args.output).is_absolute() else script_dir / args.output
-    os.makedirs(output_dir, exist_ok=True)
-
-    ts = time.strftime("%Y%m%d-%H%M%S")
-    results_file = output_dir / f"results-{ts}.json"
-    latest = output_dir / "results-latest.json"
-
-    print_lock = threading.Lock()
-    completed = [0]  # mutable counter for closure
-
-    def _save_incremental():
-        """Save current results to disk (caller must not hold print_lock)."""
-        with open(results_file, "w") as f:
-            json.dump(all_results, f, indent=2)
-        with open(latest, "w") as f:
-            json.dump(all_results, f, indent=2)
-
-    def _run_job(job):
-        task, indexer, run_num = job
-        result = run_task(client, task, indexer, args.workspace, model, run_num, args.temperature)
-        rd = result_to_dict(result)
-
-        with print_lock:
-            completed[0] += 1
-            n = completed[0]
-            status = "PASS" if result.correct else "FAIL"
-            n_tools = len(result.tool_calls)
-            tok = result.input_tokens + result.output_tokens
-            label = f"[{n}/{total_runs}] [{indexer.name:>12}] {task.id:<28} run {run_num}/{args.runs}"
-            print(f"  {label}  {status}  {result.turns}turns  {n_tools}calls  {tok:,}tok  {result.wall_time_ms:,}ms")
-            if result.error:
-                print(f"         Error: {result.error}")
-            all_results.append(rd)
-            _save_incremental()
-
-        return rd
-
-    if args.parallel <= 1:
-        # Sequential mode — no thread overhead
-        for job in jobs:
-            _run_job(job)
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=args.parallel) as pool:
-            futures = [pool.submit(_run_job, job) for job in jobs]
-            # Wait for all; exceptions propagate on .result()
-            for fut in concurrent.futures.as_completed(futures):
-                fut.result()
-
-    # Sort results for deterministic output order
-    all_results.sort(key=lambda r: (r["task_id"], r["indexer"], r["run_number"]))
-    _save_incremental()
-    print(f"\nResults saved to {results_file}")
-
-    indexer_names = [i.name for i in indexers]
-    print_summary(all_results, indexer_names)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130)

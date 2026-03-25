@@ -98,11 +98,11 @@ tasks:
     prompt: >
       The full prompt sent to the agent.
     max_turns: 10           # Cap on agent turns (prevents runaway token usage)
-    verify:
-      type: contains_all    # or: contains_any, regex_all, regex_any
-      values:
-        - "string that must appear in answer"
 ```
+
+Ground truth for grading now lives in `tasks/answer_key.yaml`. The runner uses an
+LLM judge against that answer key; legacy `verify` blocks in `tasks.yaml` are no
+longer used by the runner.
 
 ### Task Levels
 
@@ -179,17 +179,16 @@ Run all three indexers as described in "Running a Full Comparison" above.
 python runner.py --workspace . --results results/results-latest.json
 ```
 
-### 3. Manual quality scoring (L3 tasks)
+### 3. LLM quality scoring
 
-Automated verification (`contains_all`) is coarse — it checks keyword presence, not answer quality.
-For L3 tasks, manually score each answer against ground truth:
+The runner now grades answers with an LLM judge against `tasks/answer_key.yaml`
+and returns one of three outcomes:
 
-| Score | Meaning |
+| Grade | Meaning |
 |-------|---------|
-| 0 | Wrong or no answer |
-| 1 | Partial — found some relevant info but missed key elements |
-| 2 | Mostly correct — identified key items but vague on some details |
-| 3 | Comprehensive — complete with file paths and function names |
+| fail | Wrong, empty, or materially off-task |
+| partial | Some correct substance, but missing required pieces or containing notable mistakes |
+| pass | Substantially correct, with the required functions/files/relationships and no material errors |
 
 To establish ground truth, query the KG and read source code to build the full picture
 (e.g., all callers of a function traced to entry points, all shared state fields with types).

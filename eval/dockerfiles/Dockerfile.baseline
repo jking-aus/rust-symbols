@@ -1,0 +1,9 @@
+# syntax=docker/dockerfile:1
+FROM eval-base
+
+ARG LIGHTHOUSE_COMMIT=stable
+RUN git clone --depth=1 --branch=${LIGHTHOUSE_COMMIT} \
+    https://github.com/sigp/lighthouse.git /workspace && \
+    git -C /workspace config --add safe.directory /workspace
+
+WORKDIR /workspace

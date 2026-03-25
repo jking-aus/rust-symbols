@@ -50,9 +50,9 @@ tasks:
   - id: config_flag_trace
     level: 1
     category: navigate
-    description: "Trace --reconstruct-historic-states CLI flag to behavior"
+    description: "Trace --archive / --reconstruct-historic-states CLI flag to behavior"
     prompt: >
-      Trace the --reconstruct-historic-states (or --archive) CLI flag in Lighthouse
+      Trace the --archive (alias --reconstruct-historic-states) CLI flag in Lighthouse
       from where it is defined as an argument, through config parsing, to where it
       triggers actual behavior. List each step with file path, line number, and
       function name.
@@ -60,9 +60,9 @@ tasks:
     verify:
       type: contains_all
       values:
-        - "archive"
         - "reconstruct"
         - "chain_config"
+        - "cli.rs"
 
   # --- Comprehend tasks (tightened verification) ---
 

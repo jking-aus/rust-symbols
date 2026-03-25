@@ -1,4 +1,8 @@
 name: baseline
-setup_command: null
-system_prompt_extra: ""
-files: []
+modes:
+  with-source:
+    image: eval-baseline
+    mounts: []
+    system_prompt_extra: |
+      You have the full Lighthouse source code at /workspace.
+      Use the available tools to explore the codebase and answer the question.

@@ -1,0 +1,8 @@
+# syntax=docker/dockerfile:1
+ARG BASE_IMAGE=eval-base
+FROM ${BASE_IMAGE}
+
+# lighthouse-kg is cloned/pulled on the host by the build script,
+# then COPYd in. No SSH forwarding needed.
+COPY lighthouse-kg/.claude/ $HOME/.claude/
+COPY lighthouse-kg/data/ $HOME/data/

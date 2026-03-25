@@ -1,0 +1,66 @@
+EVAL JUDGMENTS
+==============
+
+Task: error_provenance | Mode: with-source | Run: 0 | Indexer: knowledge-graph
+JUDGMENT: partial
+REASONING: The agent correctly identifies the definition (line 189 vs 167 is acceptable drift) and finds 8 locations. However, it includes a material factual error: it lists load_parent (block_verification.rs:917) as a construction site when the answer key explicitly states "load_parent does not construct it" and returns ParentUnknown instead. The agent correctly identifies check_block_relevancy and the 6 beacon_chain.rs sites, but the load_parent error is a notable mistake that reduces the grade from pass to partial.
+
+---
+
+Task: test_coverage | Mode: with-source | Run: 0 | Indexer: knowledge-graph
+JUDGMENT: pass
+REASONING: The agent provides 7 test functions that exercise process_block or import_block, exceeding the minimum requirement of 3. The tests include block_gossip_verification (1066 vs 1061), verify_block_for_gossip_slashing_detection (1413 vs 1408), and verify_block_for_gossip_doppelganger_detection (1471 vs 1466), all with acceptable line drift. It also correctly identifies the payload_invalidation.rs test suite pattern. No material errors detected.
+
+---
+
+Task: cross_crate_type | Mode: with-source | Run: 0 | Indexer: knowledge-graph
+JUDGMENT: pass
+REASONING: The agent correctly identifies the definition location (fork_choice.rs:192), all three variants (Verified, Optimistic, Irrelevant) with accurate descriptions, and multiple usage sites across crates including beacon_chain (execution_payload.rs, block_verification.rs, beacon_chain.rs) and test files (ef_tests fork_choice.rs, payload_invalidation.rs). The answer substantially satisfies the task with no material errors.
+
+---
+
+Task: error_provenance | Mode: indexer-only | Run: 0 | Indexer: knowledge-graph
+JUDGMENT: partial
+REASONING: The agent finds the definition and correctly identifies check_block_relevancy as one construction site (lines 1794-1834 vs 1789-1827), but misses the other 7 construction sites listed in the answer key. It focuses on propagation/callers rather than direct construction sites, failing to mention GossipVerifiedBlock::new_without_slasher_checks or the 6 beacon_chain.rs construction sites (process_gossip_blob, process_gossip_data_columns, etc.). Finding only 1 of 8 required construction sites constitutes missing required pieces.
+
+---
+
+Task: config_flag_trace | Mode: with-source | Run: 0 | Indexer: knowledge-graph
+JUDGMENT: pass
+REASONING: The agent provides a comprehensive 9-step trace covering all required points: CLI definition (cli.rs:1249), config parsing (config.rs:557), ChainConfig field (chain_config.rs:41), startup trigger (builder.rs:1102 vs 1113 is acceptable drift), backfill trigger (historical_blocks.rs:310 vs 309), migrator dispatch (migrate.rs:200), reconstruction runner (migrate.rs:218), and core logic (reconstruct.rs:20). The trace is complete with no material errors.
+
+---
+
+Task: test_coverage | Mode: indexer-only | Run: 0 | Indexer: knowledge-graph
+JUDGMENT: pass
+REASONING: The agent lists 6 test functions that exercise process_block or import_block, exceeding the minimum of 3. While not all match the exact answer key examples, the rubric states "accept other correct examples." Tests include assert_invalid_signature in block_verification.rs, immediate_forkchoice_update_invalid_test in payload_invalidation.rs, and others that plausibly exercise the required functions. No material errors detected.
+
+---
+
+Task: cross_crate_type | Mode: indexer-only | Run: 0 | Indexer: knowledge-graph
+JUDGMENT: pass
+REASONING: The agent correctly identifies the definition (fork_choice.rs), all three variants (Verified, Optimistic, Irrelevant), and usage across multiple files including beacon_chain.rs (import_block parameter), block_verification.rs (PayloadVerificationOutcome field), and execution_payload.rs (PayloadNotifier field). The answer includes a helpful data flow section and captures the required files/functions/relationships with no material errors.
+
+---
+
+Task: attestation_verify | Mode: with-source | Run: 0 | Indexer: knowledge-graph
+JUDGMENT: pass
+REASONING: The agent provides comprehensive coverage of attestation verification including both entry points (beacon_chain.rs:2070 and :2125, minor line drift from 2115 and 2170), the staged verification pattern, detailed checks for unaggregated and aggregated attestations, signature verification functions with line numbers, batch verification, block-level verification path, and helper functions. No material errors detected.
+
+---
+
+Task: config_flag_trace | Mode: indexer-only | Run: 0 | Indexer: knowledge-graph
+JUDGMENT: pass
+REASONING: The agent provides an exceptionally comprehensive 11-step trace covering all required points with extensive architectural detail: CLI definition, config parsing, ChainConfig field, startup triggers (builder.rs:1102), backfill triggers (historical_blocks.rs:310), migrator components (migrate.rs:200, :218), and core reconstruction logic (reconstruct.rs:20). Includes a call flow diagram. No material errors; exceeds requirements.
+
+---
+
+Task: attestation_verify | Mode: indexer-only | Run: 0 | Indexer: knowledge-graph
+JUDGMENT: pass
+REASONING: The agent comprehensively covers attestation verification with both entry points (beacon_chain.rs:2125, :2070), staged pipeline details for aggregated and unaggregated attestations, verification phases with line numbers, signature verification functions, block-level verification path (verify_attestation_for_block_inclusion, verify_attestation_for_state), helper functions, and slasher integration. No material errors detected.
+
+---
+
+Task: peer_disconnect | Mode: indexer-only | Run: 0 | Indexer: knowledge-graph
+JUDGMENT: pass
+REASONING: The agent provides comprehensive coverage of peer disconnection handling including both reactive (on_connection_closed, inject_disconnect) and proactive (goodbye_peer, disconnect_peer, prune_excess_peers) paths, core functions with line numbers (inject_disconnect at mod.rs:853 vs 859 is acceptable drift), state management in PeerDB, score-based disconnections (handle_score_action, handle_ban_operation), heartbeat maintenance, event flow, and related cleanup. No material errors detected.

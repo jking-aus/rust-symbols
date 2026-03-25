@@ -1,29 +1,33 @@
 name: rust-symbols
-setup_command: "cargo run --manifest-path {workspace}/../rust-symbols/Cargo.toml --release -- {workspace} --skip-statics"
-system_prompt_extra: |
-  A pre-built index of all public symbols is available in .ai/index/.
-  **Before using Grep or Glob to explore the codebase**, check the index first:
+modes:
+  indexer-only:
+    image: eval-base
+    mounts:
+      - src: "{workspace}/.ai/index"
+        dst: "/data/index"
+        readonly: true
+    system_prompt_extra: |
+      You have a pre-built symbol index for the Lighthouse Ethereum consensus client at /data/index/.
+      You do NOT have access to the source code — use only the index to answer the question.
 
-  - Find a type: grep "^MyStruct" .ai/index/symbols.txt
-  - Find a method: grep "^MyStruct::my_method" .ai/index/symbols.txt
-  - Find all methods on a type: grep "^MyStruct::" .ai/index/symbols.txt
-  - Find which crate owns something: grep "my_crate" .ai/index/crates.txt
-  - Browse a crate's symbols: grep "." .ai/index/symbols/my_crate.txt
+      The index contains file paths, symbol names, kinds, and signatures for all public symbols.
+      Use the path and signature fields to reason about code structure and location.
 
-  Each line returns: name|kind|path|signature — grep the source file for the signature to find the exact line.
+      Use grep to search. Each line: name|kind|path|signature
 
-  Index files:
-  - symbols.txt: One line per public symbol. Format: name|kind|path|signature
-  - symbols/<crate>.txt: Same as above, split per crate
-  - crates.txt: All workspace crates. Format: crate|path|internal_deps
-  - modules.txt: Module-level overview. Format: crate|module|file|pub_count|kinds|doc
+      Files: symbols.txt, symbols/<crate>.txt, crates.txt, modules.txt
+      Always use anchored grep (^TypeName). Never read symbols.txt in full.
+  with-source:
+    image: eval-baseline
+    mounts:
+      - src: "{workspace}/.ai/index"
+        dst: "/workspace/.ai/index"
+        readonly: true
+    system_prompt_extra: |
+      You have the full Lighthouse source code at /workspace and a pre-built symbol index at /workspace/.ai/index/.
 
-  Rules:
-  - Always use anchored grep patterns (^TypeName) to avoid broad matches
-  - NEVER read symbols.txt with the Read tool — it's too large. Always grep it.
-  - After finding a symbol, read the actual source file for context.
-  - Use crates.txt to find which crate contains what
-files:
-  - .ai/index/symbols.txt
-  - .ai/index/crates.txt
-  - .ai/index/modules.txt
+      Use the index to quickly locate symbols, then read the source files for full context.
+      Use grep to search the index. Each line: name|kind|path|signature
+
+      Files: symbols.txt, symbols/<crate>.txt, crates.txt, modules.txt
+      Always use anchored grep (^TypeName). Never read symbols.txt in full.

@@ -1,0 +1,21 @@
+FROM ubuntu:24.04
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+ENV HOME=/home/agent
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git curl ca-certificates gnupg openssh-client \
+    python3 ripgrep jq \
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN npm install -g @anthropic-ai/claude-code
+
+RUN mkdir -p $HOME && \
+    git config --global user.email "eval@local" && \
+    git config --global user.name "eval"
+
+WORKDIR /data
+CMD ["bash"]
