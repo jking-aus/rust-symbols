@@ -431,9 +431,6 @@ JUDGE_SCHEMA = json.dumps({
     },
 }, separators=(",", ":"))
 
-JUDGE_MAX_PROMPT_CHARS = 60_000
-
-
 def load_answer_key(path: Path) -> dict:
     if not path.exists():
         return {}
@@ -456,40 +453,6 @@ def grade_mark(grade: str) -> str:
         "partial": "~",
         "fail": "F",
     }.get(grade, "?")
-
-
-def estimate_judge_item_size(response: dict, task: dict, key: dict) -> int:
-    facts = key.get("key_facts", [])
-    return (
-        len(task.get("description", ""))
-        + len(task.get("prompt", ""))
-        + len(key.get("summary", ""))
-        + sum(len(fact) for fact in facts)
-        + len(response.get("answer", "") or "")
-        + 500
-    )
-
-
-def chunk_judge_responses(responses: list[dict], tasks_by_id: dict[str, dict], answer_key: dict) -> list[list[dict]]:
-    batches: list[list[dict]] = []
-    batch: list[dict] = []
-    batch_chars = 0
-
-    for response in responses:
-        task = tasks_by_id.get(response["task_id"], {})
-        key = answer_key.get(response["task_id"], {})
-        item_chars = estimate_judge_item_size(response, task, key)
-        if batch and batch_chars + item_chars > JUDGE_MAX_PROMPT_CHARS:
-            batches.append(batch)
-            batch = []
-            batch_chars = 0
-        batch.append(response)
-        batch_chars += item_chars
-
-    if batch:
-        batches.append(batch)
-
-    return batches
 
 
 def build_judge_prompt(
@@ -540,7 +503,7 @@ def run_llm_judge(
     tasks: list[dict],
     answer_key: dict,
     env_vars: dict[str, str],
-    timeout: int = 120,
+    timeout: int = 600,
 ) -> dict[tuple[str, str, str, int], dict]:
     """Run Sonnet judge calls and return {(task_id, indexer, mode, run): judgment}."""
     if not answer_key:
@@ -556,60 +519,67 @@ def run_llm_judge(
 
     judgments: dict[tuple[str, str, str, int], dict] = {}
 
+    # One judge job per indexer, all in parallel
+    judge_jobs: list[tuple[str, list[dict], str, list[str]]] = []
     for indexer_name, responses in by_indexer.items():
-        batches = chunk_judge_responses(responses, tasks_by_id, answer_key)
-        for batch_num, batch in enumerate(batches, start=1):
-            prompt = build_judge_prompt(indexer_name, batch, tasks_by_id, answer_key)
-            prompt_file = tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False)
-            try:
-                prompt_file.write(prompt)
-                prompt_file.flush()
-                prompt_file.close()
+        prompt = build_judge_prompt(indexer_name, responses, tasks_by_id, answer_key)
+        prompt_file = tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False)
+        prompt_file.write(prompt)
+        prompt_file.flush()
+        prompt_file.close()
 
-                claude_cmd = (
-                    f"claude -p --output-format json "
-                    f"--json-schema '{JUDGE_SCHEMA}' "
-                    f"--model sonnet "
-                    f"--dangerously-skip-permissions "
-                    f"< /tmp/judge_prompt.md"
-                )
-                cmd = ["docker", "run", "--rm"]
-                for ekey in ("IS_SANDBOX", "CLAUDE_CODE_USE_BEDROCK",
-                             "AWS_BEARER_TOKEN_BEDROCK", "AWS_REGION"):
-                    val = env_vars.get(ekey, "")
-                    if val:
-                        cmd.extend(["-e", f"{ekey}={val}"])
-                cmd.extend(["-v", f"{prompt_file.name}:/tmp/judge_prompt.md:ro"])
-                cmd.extend(["eval-base", "bash", "-c", claude_cmd])
+        claude_cmd = (
+            f"claude -p --output-format json "
+            f"--json-schema '{JUDGE_SCHEMA}' "
+            f"--model sonnet "
+            f"--dangerously-skip-permissions "
+            f"< /tmp/judge_prompt.md"
+        )
+        cmd = ["docker", "run", "--rm"]
+        for ekey in ("IS_SANDBOX", "CLAUDE_CODE_USE_BEDROCK",
+                     "AWS_BEARER_TOKEN_BEDROCK", "AWS_REGION"):
+            val = env_vars.get(ekey, "")
+            if val:
+                cmd.extend(["-e", f"{ekey}={val}"])
+        cmd.extend(["-v", f"{prompt_file.name}:/tmp/judge_prompt.md:ro"])
+        cmd.extend(["eval-base", "bash", "-c", claude_cmd])
 
-                print(
-                    f"[judge] Evaluating {indexer_name} batch {batch_num}/{len(batches)} "
-                    f"({len(batch)} responses)..."
-                )
-                t0 = time.time()
-                result = subprocess.run(
-                    cmd, capture_output=True, text=True, timeout=timeout,
-                )
-                wall = time.time() - t0
-                print(f"[judge] {indexer_name} batch {batch_num} done ({wall:.0f}s)")
+        judge_jobs.append((indexer_name, responses, prompt_file.name, cmd))
 
-                if result.returncode != 0:
-                    print(f"[judge] ERROR {indexer_name} batch {batch_num}: exit {result.returncode}")
-                    print(f"    {(result.stderr or '')[:300]}")
-                    continue
+    print(f"[judge] Launching {len(judge_jobs)} judge containers in parallel...")
 
-                raw = json.loads(result.stdout)
-                so = raw.get("structured_output", {})
-                structured = json.loads(so) if isinstance(so, str) else (so or {})
+    def _run_judge(job):
+        indexer_name, responses, pfile, cmd = job
+        try:
+            print(f"[judge] Starting {indexer_name} ({len(responses)} responses)...")
+            t0 = time.time()
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=timeout,
+            )
+            wall = time.time() - t0
+            print(f"[judge] {indexer_name} done ({wall:.0f}s)")
 
-                for j in structured.get("judgments", []):
-                    key = (j["task_id"], indexer_name, j["mode"], j["run"])
-                    judgments[key] = j
+            if result.returncode != 0:
+                print(f"[judge] ERROR {indexer_name}: exit {result.returncode}")
+                print(f"    {(result.stderr or '')[:300]}")
+                return []
 
-            except (subprocess.TimeoutExpired, json.JSONDecodeError, Exception) as e:
-                print(f"[judge] ERROR {indexer_name} batch {batch_num}: {e}")
-            finally:
-                os.unlink(prompt_file.name)
+            raw = json.loads(result.stdout)
+            so = raw.get("structured_output", {})
+            structured = json.loads(so) if isinstance(so, str) else (so or {})
+            return [(indexer_name, j) for j in structured.get("judgments", [])]
+
+        except (subprocess.TimeoutExpired, json.JSONDecodeError, Exception) as e:
+            print(f"[judge] ERROR {indexer_name}: {e}")
+            return []
+        finally:
+            os.unlink(pfile)
+
+    with ThreadPoolExecutor(max_workers=len(judge_jobs)) as pool:
+        for result_list in pool.map(_run_judge, judge_jobs):
+            for indexer_name, j in result_list:
+                key = (j["task_id"], indexer_name, j["mode"], j["run"])
+                judgments[key] = j
 
     return judgments
 
